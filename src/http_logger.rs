@@ -1,8 +1,15 @@
-use std::{collections::HashMap, str::FromStr};
+use std::{
+    collections::HashMap,
+    str::FromStr,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-use crate::{auth::get_auth_user, server::Request};
+use jiff::{tz::Offset, ZonedDateTime};
 
-pub const DEFAULT_LOG_FORMAT: &str = r#"$remote_addr "$request" $status"#;
+use crate::{auth::get_auth_user, server::Request, utils::decode_uri};
+
+pub const DEFAULT_LOG_FORMAT: &str =
+    r#"$time_iso8601 $log_level - $remote_addr "$request" $status"#;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HttpLogger {
@@ -11,7 +18,9 @@ pub struct HttpLogger {
 
 impl Default for HttpLogger {
     fn default() -> Self {
-        DEFAULT_LOG_FORMAT.parse().unwrap()
+        DEFAULT_LOG_FORMAT
+            .parse()
+            .expect("default log format is always valid")
     }
 }
 
@@ -28,8 +37,15 @@ impl HttpLogger {
         for element in self.elements.iter() {
             match element {
                 LogElement::Variable(name) => match name.as_str() {
-                    "request" => {
-                        data.insert(name.to_string(), format!("{} {}", req.method(), req.uri()));
+                    "request" | "request_method" | "request_uri" => {
+                        let uri = req.uri().to_string();
+                        let decoded_uri = decode_uri(&uri).map(|s| s.into_owned()).unwrap_or(uri);
+                        data.entry("request".to_string())
+                            .or_insert_with(|| format!("{} {decoded_uri}", req.method()));
+                        data.entry("request_method".to_string())
+                            .or_insert_with(|| req.method().to_string());
+                        data.entry("request_uri".to_string())
+                            .or_insert_with(|| decoded_uri);
                     }
                     "remote_user" => {
                         if let Some(user) =
@@ -50,24 +66,73 @@ impl HttpLogger {
         }
         data
     }
+
     pub fn log(&self, data: &HashMap<String, String>, err: Option<String>) {
         if self.elements.is_empty() {
             return;
         }
+        let is_error = err.is_some();
+        let now = ZonedDateTime::now();
+        let time_local = now.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string();
+        let time_iso8601 = if now.offset() == Offset::UTC {
+            now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+        } else {
+            time_local.clone()
+        };
+        let msec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| format!("{:.3}", d.as_secs_f64()))
+            .unwrap_or_default();
+        let log_level = if is_error { "ERROR" } else { "INFO" };
+
         let mut output = String::new();
         for element in self.elements.iter() {
             match element {
                 LogElement::Literal(value) => output.push_str(value.as_str()),
-                LogElement::Header(name) | LogElement::Variable(name) => {
-                    output.push_str(data.get(name).map(|v| v.as_str()).unwrap_or("-"))
+                LogElement::Variable(name) => match name.as_str() {
+                    "time_local" => output.push_str(time_local.as_str()),
+                    "time_iso8601" => output.push_str(time_iso8601.as_str()),
+                    "msec" => output.push_str(msec.as_str()),
+                    "log_level" => output.push_str(log_level),
+                    _ => {
+                        let val = data
+                            .get(name.as_str())
+                            .map(|v| sanitize_log_value(v))
+                            .unwrap_or_else(|| "-".to_string());
+                        output.push_str(&val);
+                    }
+                },
+                LogElement::Header(name) => {
+                    let val = data
+                        .get(name.as_str())
+                        .map(|v| sanitize_log_value(v))
+                        .unwrap_or_else(|| "-".to_string());
+                    output.push_str(&val);
                 }
             }
         }
         match err {
-            Some(err) => error!("{} {}", output, err),
-            None => info!("{}", output),
+            Some(err) => emit_http_access(&format!("{output} {}", sanitize_log_value(&err)), true),
+            None => emit_http_access(&output, false),
         }
     }
+}
+
+/// Emit via the `log` crate with target `http_access` so the system logger
+/// prints the line verbatim (no extra timestamp/level prefix).
+fn emit_http_access(msg: &str, is_error: bool) {
+    let level = if is_error {
+        log::Level::Error
+    } else {
+        log::Level::Info
+    };
+    log::logger().log(
+        &log::Record::builder()
+            .args(format_args!("{}", msg))
+            .level(level)
+            .target("http_access")
+            .build(),
+    );
 }
 
 impl FromStr for HttpLogger {
@@ -100,4 +165,15 @@ impl FromStr for HttpLogger {
         }
         Ok(Self { elements })
     }
+}
+
+pub(crate) fn sanitize_log_value(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| match c {
+            '\\' => vec!['\\', '\\'],
+            '"' => vec!['\\', '"'],
+            c if c.is_control() => format!("\\x{:02x}", c as u32).chars().collect::<Vec<_>>(),
+            c => vec![c],
+        })
+        .collect()
 }

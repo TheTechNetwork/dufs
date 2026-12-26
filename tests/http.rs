@@ -83,6 +83,19 @@ fn get_dir_simple(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn get_dir_noscript(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = reqwest::blocking::get(format!("{}?noscript", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "text/html; charset=utf-8"
+    );
+    let text = resp.text().unwrap();
+    assert!(text.contains(r#"<td><a href="index.html">index.html</a></td>"#));
+    Ok(())
+}
+
+#[rstest]
 fn head_dir_zip(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"HEAD", format!("{}?zip", server.url())).send()?;
     assert_eq!(resp.status(), 200);
@@ -92,6 +105,96 @@ fn head_dir_zip(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     );
     assert!(resp.headers().contains_key("content-disposition"));
     assert_eq!(resp.text()?, "");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn get_dir_zip_keeps_directories(
+    #[with(&["-A", "--external-symlinks"])] server: TestServer,
+) -> Result<(), Error> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    // A regular subdirectory with distinctive permissions.
+    let dir = server.path().join("dir1");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))?;
+
+    // A symlinked directory whose target has different permissions.
+    let target = server.path().join("link-target");
+    std::fs::create_dir(&target)?;
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o710))?;
+    symlink(&target, server.path().join("link-dir"))?;
+
+    let resp = reqwest::blocking::get(format!("{}?zip", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    let bytes = resp.bytes()?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+
+    {
+        let entry = archive.by_name("dir1/")?;
+        assert!(entry.is_dir(), "dir1/ should be a directory entry");
+        assert_eq!(
+            entry.unix_mode().unwrap() & 0o7777,
+            0o750,
+            "dir1/ should keep its permissions"
+        );
+        assert!(
+            entry.last_modified().unwrap().year() >= 2020,
+            "dir1/ should keep its modification time"
+        );
+    }
+    {
+        // A symlinked directory must record the metadata of its target.
+        let entry = archive.by_name("link-dir/")?;
+        assert!(entry.is_dir(), "link-dir/ should be a directory entry");
+        assert_eq!(
+            entry.unix_mode().unwrap() & 0o7777,
+            0o710,
+            "link-dir/ should keep the target's permissions"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn get_dir_zip_sanitizes_portable_names(
+    #[with(&["-A", "--allow-archive"])] server: TestServer,
+) -> Result<(), Error> {
+    use std::collections::HashSet;
+
+    for (name, content) in [
+        ("normal.txt", "normal"),
+        ("a\\b.txt", "backslash"),
+        ("a:b", "colon"),
+        ("trail.", "dot"),
+        ("CON", "device"),
+        ("foo", "lower"),
+        ("FOO", "upper"),
+        ("café", "nfc"),
+        ("cafe\u{301}", "nfd"),
+    ] {
+        std::fs::write(server.path().join(name), content)?;
+    }
+
+    let resp = reqwest::blocking::get(format!("{}?zip", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    let bytes = resp.bytes()?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut keys = HashSet::new();
+    for index in 0..archive.len() {
+        let name = archive.by_index(index)?.name()?.to_string();
+        let name = name.trim_end_matches('/');
+        assert!(!name.contains('\\'), "raw backslash in `{name}`");
+        assert!(!name.contains(':'), "colon in `{name}`");
+        assert!(!name.ends_with('.'), "trailing dot in `{name}`");
+        let upper = name.to_ascii_uppercase();
+        assert!(
+            !matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL"),
+            "reserved device name `{name}`"
+        );
+        assert!(keys.insert(name.to_lowercase()), "duplicate name `{name}`");
+    }
     Ok(())
 }
 
@@ -145,7 +248,37 @@ fn head_dir_search(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
         resp.headers().get("content-type").unwrap(),
         "text/html; charset=utf-8"
     );
+    assert!(resp.headers().get("x-dufs-search-truncated").is_none());
     assert_eq!(resp.text()?, "");
+    Ok(())
+}
+
+#[rstest]
+fn head_dynamic_dir_omits_content_length(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    for suffix in ["", "?simple", "?json", "?noscript", "?q=test.html"] {
+        let url = format!("{}{}", server.url(), suffix);
+        let get = fetch!(b"GET", &url).send()?;
+        assert_eq!(get.status(), 200);
+        assert!(
+            get.headers().contains_key("content-length"),
+            "GET {suffix} should have Content-Length"
+        );
+        let get_content_type = get.headers().get("content-type").cloned();
+
+        // HEAD does not list/search the directory, so it cannot know the GET
+        // body length and must not advertise a mismatched Content-Length.
+        let head = fetch!(b"HEAD", &url).send()?;
+        assert_eq!(head.status(), 200);
+        assert!(
+            !head.headers().contains_key("content-length"),
+            "HEAD {suffix} should not have Content-Length"
+        );
+        assert_eq!(
+            head.headers().get("content-type").cloned(),
+            get_content_type
+        );
+        assert_eq!(head.text()?, "");
+    }
     Ok(())
 }
 
@@ -173,6 +306,23 @@ fn get_file(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn get_file_json(server: TestServer) -> Result<(), Error> {
+    let resp = reqwest::blocking::get(format!("{}index.html?json", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "application/json"
+    );
+    let json: Value = serde_json::from_str(&resp.text()?).unwrap();
+    assert_eq!(json["name"], "index.html");
+    assert_eq!(json["path_type"], "File");
+    assert!(json["size"].as_u64().is_some());
+    assert!(json["mtime"].as_u64().is_some());
+    assert!(json["etag"].as_str().is_some());
+    Ok(())
+}
+
+#[rstest]
 fn head_file(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"HEAD", format!("{}index.html", server.url())).send()?;
     assert_eq!(resp.status(), 200);
@@ -190,7 +340,7 @@ fn head_file(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn hash_file(server: TestServer) -> Result<(), Error> {
+fn hash_file(#[with(&["--allow-hash"])] server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}index.html?hash", server.url()))?;
     assert_eq!(
         resp.headers().get("content-type").unwrap(),
@@ -201,6 +351,13 @@ fn hash_file(server: TestServer) -> Result<(), Error> {
         resp.text()?,
         "c8dd395e3202674b9512f7b7f956e0d96a8ba8f572e785b0d5413ab83766dbc4"
     );
+    Ok(())
+}
+
+#[rstest]
+fn no_hash_file(server: TestServer) -> Result<(), Error> {
+    let resp = reqwest::blocking::get(format!("{}index.html?hash", server.url()))?;
+    assert_eq!(resp.status(), 403);
     Ok(())
 }
 
@@ -234,6 +391,28 @@ fn get_file_newline_path(server: TestServer) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(not(target_os = "windows"))]
+#[rstest]
+fn get_file_content_disposition_escapes_quotes(server: TestServer) -> Result<(), Error> {
+    std::fs::write(server.path().join("a\"b.txt"), b"quote")?;
+    std::fs::write(server.path().join("a\\b.txt"), b"backslash")?;
+
+    let resp = reqwest::blocking::get(format!("{}a%22b.txt", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("content-disposition").unwrap(),
+        "inline; filename=\"a\\\"b.txt\""
+    );
+
+    let resp = reqwest::blocking::get(format!("{}a%5Cb.txt", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("content-disposition").unwrap(),
+        "inline; filename=\"a\\\\b.txt\""
+    );
+    Ok(())
+}
+
 #[rstest]
 fn get_file_edit(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"GET", format!("{}index.html?edit", server.url())).send()?;
@@ -247,8 +426,32 @@ fn get_file_edit(server: TestServer) -> Result<(), Error> {
 fn get_file_edit_bin(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"GET", format!("{}{BIN_FILE}?edit", server.url())).send()?;
     assert_eq!(resp.status(), 200);
+    let body = resp.text()?;
+    let editable = retrieve_edit_file(&body).unwrap();
+    assert!(!editable);
+    let json = utils::retrieve_json(&body).unwrap();
+    assert_eq!(json["kind"].as_str(), Some("Edit"));
+    Ok(())
+}
+
+#[rstest]
+fn get_file_edit_max_size(
+    #[with(&["--set", "edit-max-size=10b"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(b"GET", format!("{}index.html?edit", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
     let editable = retrieve_edit_file(&resp.text().unwrap()).unwrap();
     assert!(!editable);
+    Ok(())
+}
+
+#[rstest]
+fn get_index_upload_concurrency(
+    #[with(&["--set", "upload-concurrency=3"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = reqwest::blocking::get(format!("{}?json", server.url()))?;
+    let json: Value = serde_json::from_str(&resp.text()?)?;
+    assert_eq!(json["upload_concurrency"], 3);
     Ok(())
 }
 
@@ -265,12 +468,9 @@ fn options_dir(server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PUT,OPTIONS,DELETE,PATCH,PROPFIND,COPY,MOVE"
+        "GET,HEAD,PUT,OPTIONS,DELETE,PATCH,PROPFIND,COPY,MOVE,CHECKAUTH,LOGOUT"
     );
-    assert_eq!(
-        resp.headers().get("dav").unwrap(),
-        "1, 2, 3, sabredav-partialupdate"
-    );
+    assert_eq!(resp.headers().get("dav").unwrap(), "1, 2, 3");
     Ok(())
 }
 
@@ -287,6 +487,16 @@ fn put_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 #[rstest]
 fn put_file_create_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}xyz/file1", server.url());
+    let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
+    assert_eq!(resp.status(), 201);
+    let resp = reqwest::blocking::get(url)?;
+    assert_eq!(resp.status(), 200);
+    Ok(())
+}
+
+#[rstest]
+fn put_file_create_deep_dir(#[with(&["--allow-upload"])] server: TestServer) -> Result<(), Error> {
+    let url = format!("{}newdir/subdir/file1", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
     assert_eq!(resp.status(), 201);
     let resp = reqwest::blocking::get(url)?;
@@ -362,5 +572,85 @@ fn resumable_upload(#[with(&["--allow-upload"])] server: TestServer) -> Result<(
     let resp = reqwest::blocking::get(url)?;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().unwrap(), "abc123");
+    Ok(())
+}
+
+#[rstest]
+fn resumable_upload_empty_append(
+    #[with(&["--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}file1", server.url());
+    let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
+    assert_eq!(resp.status(), 201);
+    let resp = fetch!(b"HEAD", &url).send()?;
+    let etag = resp.headers().get("etag").unwrap().to_str()?;
+    let resp = fetch!(b"PATCH", &url)
+        .header("X-Update-Range", "append")
+        .header("If-Match", etag)
+        .body(Vec::new())
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    let resp = reqwest::blocking::get(url)?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().unwrap(), "abc");
+    Ok(())
+}
+
+#[rstest]
+fn resumable_upload_explicit_eof_offset(
+    #[with(&["--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}file1", server.url());
+    let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
+    assert_eq!(resp.status(), 201);
+    let resp = fetch!(b"PATCH", &url)
+        .header("X-Update-Range", "bytes=3-5")
+        .body(b"123".to_vec())
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    let resp = reqwest::blocking::get(&url)?;
+    assert_eq!(resp.text().unwrap(), "abc123");
+
+    let resp = fetch!(b"PATCH", &url)
+        .header("X-Update-Range", "bytes=6-")
+        .body(b"456".to_vec())
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    let resp = reqwest::blocking::get(&url)?;
+    assert_eq!(resp.text().unwrap(), "abc123456");
+
+    let url = format!("{}file2", server.url());
+    let resp = fetch!(b"PUT", &url).body(Vec::new()).send()?;
+    assert_eq!(resp.status(), 201);
+    let resp = fetch!(b"PATCH", &url)
+        .header("X-Update-Range", "bytes=0-")
+        .body(b"xyz".to_vec())
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    let resp = reqwest::blocking::get(&url)?;
+    assert_eq!(resp.text().unwrap(), "xyz");
+    Ok(())
+}
+
+#[rstest]
+fn resumable_upload_invalid_offset(
+    #[with(&["--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}file1", server.url());
+    let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
+    assert_eq!(resp.status(), 201);
+    for range in ["bytes=4-6", "bytes=3-2"] {
+        let resp = fetch!(b"PATCH", &url)
+            .header("X-Update-Range", range)
+            .body(b"123".to_vec())
+            .send()?;
+        assert_eq!(resp.status(), 400);
+        assert_eq!(
+            resp.headers().get("x-dufs-error-code").unwrap(),
+            "invalid-upload-offset"
+        );
+        let resp = reqwest::blocking::get(&url)?;
+        assert_eq!(resp.text().unwrap(), "abc");
+    }
     Ok(())
 }

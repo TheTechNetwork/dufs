@@ -4,13 +4,17 @@
  * @property {string} name
  * @property {number} mtime
  * @property {number} size
+ * @property {string|null} etag
+ * @property {boolean} allow_upload
+ * @property {boolean} allow_delete
+ * @property {boolean} readonly_descendant
  */
 
 /**
  * @typedef {object} DATA
  * @property {string} href
  * @property {string} uri_prefix
- * @property {"Index" | "Edit" | "View"} kind
+ * @property {"Index" | "Edit" | "View" | "New"} kind
  * @property {PathItem[]} paths
  * @property {boolean} allow_upload
  * @property {boolean} allow_delete
@@ -20,6 +24,8 @@
  * @property {string} user
  * @property {boolean} dir_exists
  * @property {string} editable
+ * @property {boolean} [search_truncated]
+ * @property {"max_results" | "max_entries" | "timeout"} [search_truncated_reason]
  */
 
 var DUFS_MAX_UPLOADINGS = 1;
@@ -49,6 +55,11 @@ const IFRAME_FORMATS = [
   ".mp4", ".mov", ".avi", ".wmv", ".flv", ".webm",
   ".mp3", ".ogg", ".wav", ".m4a",
 ];
+
+// Formats that can execute scripts and therefore must be sandboxed
+const IFRAME_SANDBOX_FORMATS = [".svg"];
+
+const MAX_SUBPATHS_COUNT = 1000;
 
 const ICONS = {
   dir: `<svg height="16" viewBox="0 0 14 16" width="14"><path fill-rule="evenodd" d="M13 4H7V3c0-.66-.31-1-1-1H1c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1V5c0-.55-.45-1-1-1zM6 4H1V3h5v1z"></path></svg>`,
@@ -90,29 +101,56 @@ let $emptyFolder;
 /**
  * @type Element
  */
+let $searchNotice;
+/**
+ * @type Element
+ */
 let $editor;
 /**
  * @type Element
  */
-let $userBtn;
+let $loginBtn;
+/**
+ * @type Element
+ */
+let $logoutBtn;
 /**
  * @type Element
  */
 let $userName;
 
-// Produce table when window loads
-window.addEventListener("DOMContentLoaded", async () => {
+// manage unload event to prevent leaving with uploads in progress
+const beforeUnloadHandler = (event) => {
+  if (Uploader.queues.length > 0 || Uploader.runnings > 0) {
+    event.preventDefault();
+    event.returnValue = '';
+    return ''; // for some browsers
+  }
+};
+
+async function initialize() {
   const $indexData = document.getElementById('index-data');
   if (!$indexData) {
     alert("No data");
     return;
   }
 
-  DATA = JSON.parse($indexData.innerHTML);
+  DATA = JSON.parse(decodeBase64($indexData.innerHTML));
+  if (DATA.upload_concurrency) {
+    DUFS_MAX_UPLOADINGS = DATA.upload_concurrency;
+  }
   DIR_EMPTY_NOTE = PARAMS.q ? 'No results' : DATA.dir_exists ? 'Empty folder' : 'Folder will be created when a file is uploaded';
 
   await ready();
-});
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initialize, {
+    once: true,
+  });
+} else {
+  queueMicrotask(initialize);
+}
 
 async function ready() {
   $pathsTable = document.querySelector(".paths-table");
@@ -120,9 +158,13 @@ async function ready() {
   $pathsTableBody = document.querySelector(".paths-table tbody");
   $uploadersTable = document.querySelector(".uploaders-table");
   $emptyFolder = document.querySelector(".empty-folder");
+  $searchNotice = document.querySelector(".search-notice");
   $editor = document.querySelector(".editor");
-  $userBtn = document.querySelector(".user-btn");
+  $loginBtn = document.querySelector(".login-btn");
+  $logoutBtn = document.querySelector(".logout-btn");
   $userName = document.querySelector(".user-name");
+
+  window.addEventListener('beforeunload', beforeUnloadHandler);
 
   addBreadcrumb(DATA.href, DATA.uri_prefix);
 
@@ -141,6 +183,11 @@ async function ready() {
     document.querySelector(".editor-page").classList.remove("hidden");
 
     await setupEditorPage();
+  } else if (DATA.kind === "New") {
+    document.title = `New ${DATA.href} - Dufs`;
+    document.querySelector(".editor-page").classList.remove("hidden");
+
+    await setupEditorPage();
   }
 }
 
@@ -154,9 +201,36 @@ class Uploader {
     /**
      * @type Element
      */
-    this.$uploadStatus = null
-    this.uploaded = 0;
+    this.$status = null;
+    /**
+     * @type Element
+     */
+    this.$size = null;
+    /**
+     * @type Element
+     */
+    this.$percent = null;
+    /**
+     * @type Element
+     */
+    this.$speed = null;
+    /**
+     * @type Element
+     */
+    this.$eta = null;
+    // speed ring buffer, mirrors curl's progress meter (6 records, one per
+    // second, giving a 5-second window) so the displayed speed stays stable
+    this.startTime = 0;
+    this.speedRecords = 0;
+    this.speedAmounts = [];
+    this.speedTimes = [];
+    this.currentSpeed = 0;
     this.uploadOffset = 0;
+    this.uploadEtag = null;
+    this.sentBytes = 0;
+    this.resumable = false;
+    this.probeOnDeleteDisabled = true;
+    this.active = false;
     this.lastUptime = 0;
     this.name = [...pathParts, file.name].join("/");
     this.idx = Uploader.globalIdx++;
@@ -175,13 +249,23 @@ class Uploader {
     <td class="path cell-name">
       <a href="${url}">${encodedName}</a>
     </td>
-    <td class="cell-status upload-status" id="uploadStatus${idx}"></td>
+    <td class="cell-status" id="uploadStatus${idx}"></td>
+    <td class="cell-size" id="uploadSize${idx}"></td>
+    <td class="cell-percent" id="uploadPercent${idx}"></td>
+    <td class="cell-speed" id="uploadSpeed${idx}"></td>
+    <td class="cell-eta" id="uploadEta${idx}"></td>
   </tr>`);
     $uploadersTable.classList.remove("hidden");
     $emptyFolder.classList.add("hidden");
-    this.$uploadStatus = document.getElementById(`uploadStatus${idx}`);
-    this.$uploadStatus.innerHTML = '-';
-    this.$uploadStatus.addEventListener("click", e => {
+    this.$status = document.getElementById(`uploadStatus${idx}`);
+    this.$percent = document.getElementById(`uploadPercent${idx}`);
+    this.$size = document.getElementById(`uploadSize${idx}`);
+    this.$speed = document.getElementById(`uploadSpeed${idx}`);
+    this.$eta = document.getElementById(`uploadEta${idx}`);
+    this.$status.textContent = "-";
+    this.$percent.textContent = formatPercent(0);
+    this.$size.textContent = formatUploadSize(0, this.file.size);
+    this.$status.addEventListener("click", e => {
       const nodeId = e.target.id;
       const matches = /^retry(\d+)$/.exec(nodeId);
       if (matches) {
@@ -197,8 +281,14 @@ class Uploader {
   ajax() {
     const { url } = this;
 
-    this.uploaded = 0;
-    this.lastUptime = Date.now();
+    this.sentBytes = 0;
+    this.startTime = Date.now();
+    this.lastUptime = this.startTime;
+    this.speedRecords = 1;
+    this.speedAmounts = [0];
+    this.speedTimes = [0];
+    this.currentSpeed = 0;
+    this.$status.textContent = "↑";
 
     const ajax = new XMLHttpRequest();
     ajax.upload.addEventListener("progress", e => this.progress(e), false);
@@ -208,16 +298,40 @@ class Uploader {
           this.complete();
         } else {
           if (ajax.status != 0) {
-            this.fail(`${ajax.status} ${ajax.statusText}`);
+            const code = ajax.getResponseHeader("x-dufs-error-code");
+            const hadData = this.sentBytes > 0 || this.uploadOffset > 0;
+            const canResume =
+              hadData &&
+              (ajax.status === 408 ||
+                ajax.status >= 500 ||
+                (ajax.status === 412 && this.uploadOffset > 0));
+            if (code === "upload-disabled") {
+              this.fail("upload is disabled");
+            } else if (code === "delete-disabled") {
+              this.fail("overwriting is disabled", this.probeOnDeleteDisabled);
+            } else if (code === "readonly-descendant") {
+              this.fail("directory contains read-only entries");
+            } else {
+              this.fail(`${ajax.status} ${ajax.statusText}`, canResume);
+            }
           }
         }
       }
     })
-    ajax.addEventListener("error", () => this.fail(), false);
-    ajax.addEventListener("abort", () => this.fail(), false);
+    ajax.addEventListener("error", () => {
+      const canResume = this.sentBytes > 0 || this.uploadOffset > 0;
+      this.fail("", canResume);
+    }, false);
+    ajax.addEventListener("abort", () => {
+      const canResume = this.sentBytes > 0 || this.uploadOffset > 0;
+      this.fail("", canResume);
+    }, false);
     if (this.uploadOffset > 0) {
       ajax.open("PATCH", url);
       ajax.setRequestHeader("X-Update-Range", "append");
+      if (this.uploadEtag) {
+        ajax.setRequestHeader("If-Match", this.uploadEtag);
+      }
       ajax.send(this.file.slice(this.uploadOffset));
     } else {
       ajax.open("PUT", url);
@@ -227,44 +341,193 @@ class Uploader {
   }
 
   async retry() {
-    const { url } = this;
-    let res = await fetch(url, {
-      method: "HEAD",
-    });
-    let uploadOffset = 0;
-    if (res.status == 200) {
-      let value = res.headers.get("content-length");
-      uploadOffset = parseInt(value) || 0;
+    this.$status.innerHTML = `<span title="Retrying">…</span>`;
+    if (this.resumable) {
+      let point;
+      try {
+        point = await this.findResumePoint();
+      } catch {
+        // Transient verification failure: keep resumable state so the next
+        // retry probes again instead of issuing a full PUT.
+        this.$status.innerHTML = `<span title="Resume check failed">✗</span><span class="retry-btn" id="retry${this.idx}" title="Retry">↻</span>`;
+        failUploaders.set(this.idx, this);
+        return;
+      }
+      if (point) {
+        this.uploadOffset = point.offset;
+        this.uploadEtag = point.etag;
+      } else {
+        // A full PUT after a failed resume check may still hit delete-disabled;
+        // don't re-arm probing for a file we already verified doesn't match.
+        this.probeOnDeleteDisabled = false;
+        this.resumable = false;
+        this.uploadOffset = 0;
+        this.uploadEtag = null;
+      }
+    } else {
+      this.uploadOffset = 0;
+      this.uploadEtag = null;
     }
-    this.uploadOffset = uploadOffset;
-    this.ajax();
-  }
-
-  progress(event) {
-    const now = Date.now();
-    const speed = (event.loaded - this.uploaded) / (now - this.lastUptime) * 1000;
-    const [speedValue, speedUnit] = formatSize(speed);
-    const speedText = `${speedValue} ${speedUnit}/s`;
-    const progress = formatPercent(((event.loaded + this.uploadOffset) / this.file.size) * 100);
-    const duration = formatDuration((event.total - event.loaded) / speed);
-    this.$uploadStatus.innerHTML = `<span style="width: 80px;">${speedText}</span><span>${progress} ${duration}</span>`;
-    this.uploaded = event.loaded;
-    this.lastUptime = now;
-  }
-
-  complete() {
-    const $uploadStatusNew = this.$uploadStatus.cloneNode(true);
-    $uploadStatusNew.innerHTML = `✓`;
-    this.$uploadStatus.parentNode.replaceChild($uploadStatusNew, this.$uploadStatus);
-    this.$uploadStatus = null;
     failUploaders.delete(this.idx);
-    Uploader.runnings--;
+    Uploader.queues.push(this);
     Uploader.runQueue();
   }
 
-  fail(reason = "") {
-    this.$uploadStatus.innerHTML = `<span style="width: 20px;" title="${reason}">✗</span><span class="retry-btn" id="retry${this.idx}" title="Retry">↻</span>`;
+  async findResumePoint() {
+    const { url } = this;
+    const res = await fetch(url, {
+      method: "HEAD",
+    });
+    if (res.status === 404) return null;
+    if (res.status !== 200) {
+      throw new Error(`Resume check HEAD failed with status ${res.status}`);
+    }
+    const etag = res.headers.get("etag");
+    const remoteSize = Number.parseInt(res.headers.get("content-length") ?? "", 10);
+    if (
+      !etag ||
+      !Number.isSafeInteger(remoteSize) ||
+      remoteSize <= 0 ||
+      remoteSize > this.file.size
+    ) {
+      return null;
+    }
+    const rangeRes = await fetch(url, {
+      headers: {
+        Range: `bytes=0-${remoteSize - 1}`,
+        "If-Range": etag,
+      },
+    });
+    if (
+      rangeRes.status === 408 ||
+      rangeRes.status === 429 ||
+      rangeRes.status >= 500
+    ) {
+      try {
+        await rangeRes.body?.cancel();
+      } catch {
+        // The body may already be closed or otherwise uncancellable.
+      }
+      throw new Error(`Resume check range failed with status ${rangeRes.status}`);
+    }
+    const rangeEtag = rangeRes.headers.get("etag");
+    const contentRange = rangeRes.headers.get("content-range");
+    if (
+      rangeRes.status !== 206 ||
+      !rangeEtag ||
+      rangeEtag !== etag ||
+      !contentRange ||
+      contentRange.trim() !== `bytes 0-${remoteSize - 1}/${remoteSize}`
+    ) {
+      try {
+        await rangeRes.body?.cancel();
+      } catch {
+        // The body may already be closed or otherwise uncancellable.
+      }
+      return null;
+    }
+    const reader = rangeRes.body?.getReader();
+    if (!reader) return null;
+    let offset = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+        if (offset + value.length > remoteSize) {
+          await reader.cancel();
+          return null;
+        }
+        const local = new Uint8Array(
+          await this.file.slice(offset, offset + value.length).arrayBuffer(),
+        );
+        if (local.length !== value.length) {
+          await reader.cancel();
+          return null;
+        }
+        for (let i = 0; i < value.length; i++) {
+          if (local[i] !== value[i]) {
+            await reader.cancel();
+            return null;
+          }
+        }
+        offset += value.length;
+      }
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    }
+    if (offset !== remoteSize) return null;
+    return {
+      offset: remoteSize,
+      etag: rangeEtag,
+    };
+  }
+
+  progress(event) {
+    this.sentBytes = Math.max(this.sentBytes, event.loaded);
+    const now = Date.now();
+    this.calcSpeed(now - this.startTime, event.loaded);
+    if (now - this.lastUptime < 300) return; // throttle update for safari
+    this.lastUptime = now;
+    const uploadedSize = this.uploadOffset + event.loaded;
+    const [speedValue, speedUnit] = formatFileSize(this.currentSpeed);
+    this.$status.textContent = "↑";
+    this.$percent.textContent = formatPercent((uploadedSize / this.file.size) * 100);
+    this.$size.textContent = formatUploadSize(uploadedSize, this.file.size);
+    this.$speed.textContent = `${speedValue} ${speedUnit}/s`;
+    this.$eta.textContent = formatDuration(this.currentSpeed > 0 ? (event.total - event.loaded) / this.currentSpeed : Infinity);
+  }
+
+  /**
+   * Update the smoothed speed using curl's progress meter algorithm: keep a
+   * 6-record ring buffer (one record per second, a 5-second window), add a
+   * record at most once per second, and average over the buffered window.
+   * @param {number} elapsed milliseconds since the transfer started
+   * @param {number} amount bytes transferred so far
+   */
+  calcSpeed(elapsed, amount) {
+    const records = 6;
+    const iNext = this.speedRecords % records;
+    let iLatest = iNext > 0 ? iNext - 1 : records - 1;
+    if (elapsed - this.speedTimes[iLatest] < 1000) return;
+    this.speedRecords++;
+    iLatest = iNext;
+    this.speedAmounts[iLatest] = amount;
+    this.speedTimes[iLatest] = elapsed;
+    const iOldest = this.speedRecords < records ? 0 : (iLatest + 1) % records;
+    const duration = this.speedTimes[iLatest] - this.speedTimes[iOldest];
+    const delta = this.speedAmounts[iLatest] - this.speedAmounts[iOldest];
+    this.currentSpeed = duration > 0 ? delta / duration * 1000 : 0;
+  }
+
+  complete() {
+    if (!this.active) return;
+    this.$status.textContent = "✓";
+    this.$percent.textContent = formatPercent(100);
+    this.$size.textContent = formatUploadSize(this.file.size, this.file.size);
+    this.$speed.textContent = "";
+    this.$eta.textContent = "";
+    this.uploadOffset = 0;
+    this.uploadEtag = null;
+    this.resumable = false;
+    failUploaders.delete(this.idx);
+    this.finish();
+  }
+
+  fail(reason = "", resumable = false) {
+    if (!this.active) return;
+    this.resumable = resumable;
+    this.$status.innerHTML = `<span title="${reason}">✗</span><span class="retry-btn" id="retry${this.idx}" title="Retry">↻</span>`;
+    this.$speed.textContent = "";
+    this.$eta.textContent = "";
     failUploaders.set(this.idx, this);
+    this.finish();
+  }
+
+  finish() {
+    if (!this.active) return;
+    this.active = false;
     Uploader.runnings--;
     Uploader.runQueue();
   }
@@ -287,6 +550,7 @@ Uploader.runQueue = async () => {
   if (Uploader.queues.length == 0) return;
   Uploader.runnings++;
   let uploader = Uploader.queues.shift();
+  uploader.active = true;
   if (!Uploader.auth) {
     Uploader.auth = true;
     try {
@@ -309,16 +573,13 @@ function addBreadcrumb(href, uri_prefix) {
   if (href === "/") {
     parts = [""];
   } else {
-    parts = href.split("/");
+    parts = href.replace(/\/+$/, "").split("/");
   }
   const len = parts.length;
-  let path = uri_prefix;
+  let path = uri_prefix.endsWith("/") ? uri_prefix : uri_prefix + "/";
   for (let i = 0; i < len; i++) {
     const name = parts[i];
     if (i > 0) {
-      if (!path.endsWith("/")) {
-        path += "/";
-      }
       path += encodeURIComponent(name);
     }
     const encodedName = encodedStr(name);
@@ -327,9 +588,12 @@ function addBreadcrumb(href, uri_prefix) {
     } else if (i === len - 1) {
       $breadcrumb.insertAdjacentHTML("beforeend", `<b>${encodedName}</b>`);
     } else {
-      $breadcrumb.insertAdjacentHTML("beforeend", `<a href="${path}">${encodedName}</a>`);
+      $breadcrumb.insertAdjacentHTML("beforeend", `<a href="${path}/">${encodedName}</a>`);
     }
     if (i !== len - 1) {
+      if (i > 0) {
+        path += "/";
+      }
       $breadcrumb.insertAdjacentHTML("beforeend", `<span class="separator">/</span>`);
     }
   }
@@ -340,6 +604,7 @@ async function setupIndexPage() {
     const $download = document.querySelector(".download");
     $download.href = baseUrl() + "?zip";
     $download.title = "Download folder as a .zip file";
+    $download.classList.add("dlwt");
     $download.classList.remove("hidden");
   }
 
@@ -358,8 +623,42 @@ async function setupIndexPage() {
     setupSearch();
   }
 
+  renderSearchNotice();
   renderPathsTableHead();
   renderPathsTableBody();
+
+  if (DATA.user) {
+    setupDownloadWithToken();
+  }
+}
+
+/**
+ * Show an explicit warning when a configured server search limit truncated
+ * the result set.
+ */
+function renderSearchNotice() {
+  if (!$searchNotice) return;
+  if (!DATA.search_truncated) {
+    $searchNotice.classList.add("hidden");
+    return;
+  }
+  let message;
+  switch (DATA.search_truncated_reason) {
+    case "max_results":
+      message = "Search results may be incomplete because the result limit was reached.";
+      break;
+    case "max_entries":
+      message = "Search results may be incomplete because the directory traversal limit was reached.";
+      break;
+    case "timeout":
+      message = "Search results may be incomplete because the search timed out.";
+      break;
+    default:
+      message = "Search results may be incomplete because a server search limit was reached.";
+      break;
+  }
+  $searchNotice.textContent = `${message} Narrow the query or adjust the server search limits.`;
+  $searchNotice.classList.remove("hidden");
 }
 
 /**
@@ -383,13 +682,15 @@ function renderPathsTableHead() {
       text: "Size",
     }
   ];
+  const currentSort = PARAMS.sort || DATA.sort || "name";
+  const currentOrder = PARAMS.order || DATA.order || "asc";
   $pathsTableHead.insertAdjacentHTML("beforeend", `
     <tr>
       ${headerItems.map(item => {
     let svg = `<svg width="12" height="12" viewBox="0 0 16 16"><path fill-rule="evenodd" d="M11.5 15a.5.5 0 0 0 .5-.5V2.707l3.146 3.147a.5.5 0 0 0 .708-.708l-4-4a.5.5 0 0 0-.708 0l-4 4a.5.5 0 1 0 .708.708L11 2.707V14.5a.5.5 0 0 0 .5.5zm-7-14a.5.5 0 0 1 .5.5v11.793l3.146-3.147a.5.5 0 0 1 .708.708l-4 4a.5.5 0 0 1-.708 0l-4-4a.5.5 0 0 1 .708-.708L4 13.293V1.5a.5.5 0 0 1 .5-.5z"/></svg>`;
     let order = "desc";
-    if (PARAMS.sort === item.name) {
-      if (PARAMS.order === "desc") {
+    if (currentSort === item.name) {
+      if (currentOrder === "desc") {
         order = "asc";
         svg = `<svg width="12" height="12" viewBox="0 0 16 16"><path fill-rule="evenodd" d="M8 1a.5.5 0 0 1 .5.5v11.793l3.146-3.147a.5.5 0 0 1 .708.708l-4 4a.5.5 0 0 1-.708 0l-4-4a.5.5 0 0 1 .708-.708L7.5 13.293V1.5A.5.5 0 0 1 8 1z"/></svg>`
       } else {
@@ -414,8 +715,15 @@ function renderPathsTableBody() {
     if (len > 0) {
       $pathsTable.classList.remove("hidden");
     }
+    // Show an action column when it is available for the current directory or
+    // at least one entry. Rows without permission render the action disabled.
+    const showMove =
+      (DATA.allow_upload && DATA.allow_delete) ||
+      DATA.paths.some((p) => p?.allow_upload && p?.allow_delete);
+    const showDelete =
+      DATA.allow_delete || DATA.paths.some((p) => p?.allow_delete);
     for (let i = 0; i < len; i++) {
-      addPath(DATA.paths[i], i);
+      addPath(DATA.paths[i], i, showMove, showDelete);
     }
   } else {
     $emptyFolder.textContent = DIR_EMPTY_NOTE;
@@ -424,54 +732,88 @@ function renderPathsTableBody() {
 }
 
 /**
+ * Render an action button that the current account cannot use.
+ * @param {string} icon
+ * @param {string} title
+ */
+function disabledAction(icon, title) {
+  return `<span class="action-btn disabled" title="${title}" aria-disabled="true">${icon}</span>`;
+}
+
+/**
+ * Explain why an entry cannot be modified by the current account.
+ * @param {PathItem} file
+ * @param {"move" | "delete"} action
+ */
+function deniedReason(file, action) {
+  if (file.readonly_descendant) {
+    return "the directory contains read-only entries";
+  }
+  return "the entry is read-only";
+}
+
+/**
  * Add pathitem
  * @param {PathItem} file
  * @param {number} index
+ * @param {boolean} showMove
+ * @param {boolean} showDelete
  */
-function addPath(file, index) {
+function addPath(file, index, showMove, showDelete) {
   const encodedName = encodedStr(file.name);
   let url = newUrl(file.name);
   let actionDelete = "";
   let actionDownload = "";
   let actionMove = "";
-  let actionEdit = "";
-  let actionView = "";
+  let actionEditOrView = "";
   let isDir = file.path_type.endsWith("Dir");
   if (isDir) {
     url += "/";
     if (DATA.allow_archive) {
       actionDownload = `
       <div class="action-btn">
-        <a href="${url}?zip" title="Download folder as a .zip file">${ICONS.download}</a>
+        <a class="dlwt" href="${url}?zip" title="Download folder as a .zip file" download>${ICONS.download}</a>
       </div>`;
     }
   } else {
     actionDownload = `
     <div class="action-btn" >
-      <a href="${url}" title="Download file" download>${ICONS.download}</a>
+      <a class="dlwt" href="${url}" title="Download file" download>${ICONS.download}</a>
     </div>`;
   }
-  if (DATA.allow_delete) {
-    if (DATA.allow_upload) {
-      actionMove = `<div onclick="movePath(${index})" class="action-btn" id="moveBtn${index}" title="Move to new path">${ICONS.move}</div>`;
-      if (!isDir) {
-        actionEdit = `<a class="action-btn" title="Edit file" target="_blank" href="${url}?edit">${ICONS.edit}</a>`;
-      }
+  const canMove = file.allow_upload && file.allow_delete;
+  const canEdit = !isDir && canMove;
+  if (showMove) {
+    if (canMove) {
+      actionMove = `<div onclick="movePath(${index})" class="action-btn" id="moveBtn${index}" title="Move & Rename">${ICONS.move}</div>`;
+    } else {
+      actionMove = disabledAction(ICONS.move, `Cannot move: ${deniedReason(file, "move")}`);
     }
-    actionDelete = `
-    <div onclick="deletePath(${index})" class="action-btn" id="deleteBtn${index}" title="Delete">${ICONS.delete}</div>`;
   }
-  if (!actionEdit && !isDir) {
-    actionView = `<a class="action-btn" title="View file" target="_blank" href="${url}?view">${ICONS.view}</a>`;
+  if (showDelete) {
+    if (file.allow_delete) {
+      actionDelete = `
+    <div onclick="deletePath(${index})" class="action-btn" id="deleteBtn${index}" title="Delete">${ICONS.delete}</div>`;
+    } else {
+      actionDelete = disabledAction(ICONS.delete, `Cannot delete: ${deniedReason(file, "delete")}`);
+    }
+  }
+  if (!isDir) {
+    if (canEdit) {
+      actionEditOrView = `<a class="action-btn" title="Edit file" target="_blank" href="${url}?edit">${ICONS.edit}</a>`;
+    } else {
+      actionEditOrView = `<a class="action-btn" title="View file" target="_blank" href="${url}?view">${ICONS.view}</a>`;
+    }
   }
   let actionCell = `
   <td class="cell-actions">
     ${actionDownload}
-    ${actionView}
     ${actionMove}
     ${actionDelete}
-    ${actionEdit}
+    ${actionEditOrView}
   </td>`;
+
+  let sizeDisplay = isDir ? formatDirSize(file.size) : formatFileSize(file.size).join(" ");
 
   $pathsTableBody.insertAdjacentHTML("beforeend", `
 <tr id="addPath${index}">
@@ -482,65 +824,102 @@ function addPath(file, index) {
     <a href="${url}" ${isDir ? "" : `target="_blank"`}>${encodedName}</a>
   </td>
   <td class="cell-mtime">${formatMtime(file.mtime)}</td>
-  <td class="cell-size">${formatSize(file.size).join(" ")}</td>
+  <td class="cell-size">${sizeDisplay}</td>
   ${actionCell}
 </tr>`);
 }
 
 function setupDropzone() {
-  ["drag", "dragstart", "dragend", "dragover", "dragenter", "dragleave", "drop"].forEach(name => {
+  ["dragover", "dragenter", "dragleave", "drop"].forEach(name => {
     document.addEventListener(name, e => {
       e.preventDefault();
       e.stopPropagation();
     });
   });
   document.addEventListener("drop", async e => {
-    if (!e.dataTransfer.items[0].webkitGetAsEntry) {
-      const files = Array.from(e.dataTransfer.files).filter(v => v.size > 0);
-      for (const file of files) {
+    const items = e.dataTransfer?.items;
+    if (!items?.length && !e.dataTransfer?.files?.length) return;
+    const entries = [];
+    if (items?.length && items[0].webkitGetAsEntry) {
+      for (let i = 0; i < items.length; i++) {
+        const entry = items[i].webkitGetAsEntry();
+        if (entry) entries.push(entry);
+      }
+    }
+    if (entries.length > 0) {
+      addFileEntries(entries, []);
+    } else {
+      for (const file of e.dataTransfer.files) {
         new Uploader(file, []).upload();
       }
-    } else {
-      const entries = [];
-      const len = e.dataTransfer.items.length;
-      for (let i = 0; i < len; i++) {
-        entries.push(e.dataTransfer.items[i].webkitGetAsEntry());
-      }
-      addFileEntries(entries, []);
     }
   });
 }
 
 async function setupAuth() {
   if (DATA.user) {
-    $userBtn.classList.remove("hidden");
+    $logoutBtn.classList.remove("hidden");
+    $logoutBtn.addEventListener("click", logout);
     $userName.textContent = DATA.user;
   } else {
-    const $loginBtn = document.querySelector(".login-btn");
     $loginBtn.classList.remove("hidden");
     $loginBtn.addEventListener("click", async () => {
       try {
-        await checkAuth();
-        location.reload();
-      } catch (err) {
-        alert(err.message);
-      }
+        await checkAuth("login");
+      } catch { }
+      location.reload();
     });
   }
+}
+
+function setupDownloadWithToken() {
+  document.querySelectorAll("a.dlwt").forEach(link => {
+    link.addEventListener("click", async e => {
+      e.preventDefault();
+      try {
+        const link = e.currentTarget || e.target;
+        const originalHref = link.getAttribute("href");
+        const tokengenUrl = new URL(originalHref);
+        tokengenUrl.searchParams.set("tokengen", "");
+        const res = await fetch(tokengenUrl);
+        if (!res.ok) throw new Error("Failed to fetch token");
+        const token = await res.text();
+        const downloadUrl = new URL(originalHref);
+        downloadUrl.searchParams.set("token", token);
+        const tempA = document.createElement("a");
+        tempA.href = downloadUrl.toString();
+        tempA.download = "";
+        document.body.appendChild(tempA);
+        tempA.click();
+        document.body.removeChild(tempA);
+      } catch (err) {
+        alert(`Failed to download, ${err.message}`);
+      }
+    });
+  });
 }
 
 function setupSearch() {
   const $searchbar = document.querySelector(".searchbar");
   $searchbar.classList.remove("hidden");
+  const submitSearch = () => {
+    if ($searchbar.requestSubmit) {
+      $searchbar.requestSubmit();
+    } else {
+      $searchbar.dispatchEvent(new Event("submit", { cancelable: true }));
+    }
+  };
+  $searchbar.querySelector(".icon").addEventListener("click", submitSearch);
   $searchbar.addEventListener("submit", event => {
     event.preventDefault();
     const formData = new FormData($searchbar);
     const q = formData.get("q");
-    let href = baseUrl();
-    if (q) {
-      href += "?q=" + q;
-    }
-    location.href = href;
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (PARAMS.sort) params.set("sort", PARAMS.sort);
+    if (PARAMS.order) params.set("order", PARAMS.order);
+    const query = params.toString();
+    location.href = query ? `${baseUrl()}?${query}` : baseUrl();
   });
   if (PARAMS.q) {
     document.getElementById('search').value = PARAMS.q;
@@ -554,6 +933,7 @@ function setupUploadFile() {
     for (let file of files) {
       new Uploader(file, []).upload();
     }
+    e.target.value = "";
   });
 }
 
@@ -577,37 +957,51 @@ function setupNewFile() {
 
 async function setupEditorPage() {
   const url = baseUrl();
+  const isNew = DATA.kind == "New";
+  const canSave =
+    DATA.editable &&
+    DATA.kind != "View" &&
+    DATA.allow_upload &&
+    (isNew || DATA.allow_delete);
 
-  const $download = document.querySelector(".download");
-  $download.classList.remove("hidden");
-  $download.href = url;
+  if (!isNew) {
+    const $download = document.querySelector(".download");
+    $download.classList.remove("hidden");
+    $download.href = url;
+  }
 
   if (DATA.kind == "Edit") {
-    const $moveFile = document.querySelector(".move-file");
-    $moveFile.classList.remove("hidden");
-    $moveFile.addEventListener("click", async () => {
-      const query = location.href.slice(url.length);
-      const newFileUrl = await doMovePath(url);
-      if (newFileUrl) {
-        location.href = newFileUrl + query;
-      }
-    });
-
-    const $deleteFile = document.querySelector(".delete-file");
-    $deleteFile.classList.remove("hidden");
-    $deleteFile.addEventListener("click", async () => {
-      const url = baseUrl();
-      const name = baseName(url);
-      await doDeletePath(name, url, () => {
-        location.href = location.href.split("/").slice(0, -1).join("/");
+    if (DATA.allow_upload && DATA.allow_delete) {
+      const $moveFile = document.querySelector(".move-file");
+      $moveFile.classList.remove("hidden");
+      $moveFile.addEventListener("click", async () => {
+        const query = location.href.slice(url.length);
+        const newFileUrl = await doMovePath(url, false);
+        if (newFileUrl) {
+          location.href = newFileUrl + query;
+        }
       });
-    });
+    }
 
+    if (DATA.allow_delete) {
+      const $deleteFile = document.querySelector(".delete-file");
+      $deleteFile.classList.remove("hidden");
+      $deleteFile.addEventListener("click", async () => {
+        const url = baseUrl();
+        const name = baseName(url);
+        await doDeletePath(name, url, () => {
+          location.href = new URL(".", baseUrl()).href;
+        });
+      });
+    }
+  } else if (DATA.kind == "View") {
+    $editor.readOnly = true;
+  }
+
+  if ((DATA.kind == "Edit" || isNew) && canSave) {
     const $saveBtn = document.querySelector(".save-btn");
     $saveBtn.classList.remove("hidden");
     $saveBtn.addEventListener("click", saveChange);
-  } else if (DATA.kind == "View") {
-    $editor.readonly = true;
   }
 
   if (!DATA.editable) {
@@ -615,15 +1009,24 @@ async function setupEditorPage() {
     const url = baseUrl();
     const ext = extName(baseName(url));
     if (IFRAME_FORMATS.find(v => v === ext)) {
-      $notEditable.insertAdjacentHTML("afterend", `<iframe src="${url}" sandbox width="100%" height="${window.innerHeight - 100}px"></iframe>`);
+      const sandbox = IFRAME_SANDBOX_FORMATS.find(v => v === ext) ? " sandbox" : "";
+      $notEditable.insertAdjacentHTML("afterend", `<iframe src="${url}"${sandbox} width="100%" height="${window.innerHeight - 100}px"></iframe>`);
     } else {
       $notEditable.classList.remove("hidden");
-      $notEditable.textContent = "Cannot edit because file is too large or binary.";
+      $notEditable.textContent = DATA.kind == "View"
+        ? "Cannot preview because file is too large or binary."
+        : "Cannot edit because file is too large or binary.";
     }
     return;
   }
 
   $editor.classList.remove("hidden");
+  $editor.readOnly = !canSave;
+  if (isNew) {
+    $editor.value = "";
+    $editor.focus();
+    return;
+  }
   try {
     const res = await fetch(baseUrl());
     await assertResOK(res);
@@ -637,7 +1040,7 @@ async function setupEditorPage() {
       $editor.value = decoder.decode(dataView);
     }
   } catch (err) {
-    alert(`Failed get file, ${err.message}`);
+    alert(`Failed to get file, ${err.message}`);
   }
 }
 
@@ -670,7 +1073,13 @@ async function doDeletePath(name, url, cb) {
     await assertResOK(res);
     cb();
   } catch (err) {
-    alert(`Cannot delete \`${file.name}\`, ${err.message}`);
+    if (err.code === "readonly-descendant") {
+      alert(`Cannot delete \`${name}\`: the directory contains read-only entries`);
+    } else if (err.code === "delete-disabled") {
+      alert(`Cannot delete \`${name}\`: delete is disabled`);
+    } else {
+      alert(`Cannot delete \`${name}\`, ${err.message}`);
+    }
   }
 }
 
@@ -683,45 +1092,89 @@ async function movePath(index) {
   const file = DATA.paths[index];
   if (!file) return;
   const fileUrl = newUrl(file.name);
-  const newFileUrl = await doMovePath(fileUrl);
+  const sourceIsDir = file.path_type === "Dir";
+  const newFileUrl = await doMovePath(fileUrl, sourceIsDir);
   if (newFileUrl) {
-    location.href = newFileUrl.split("/").slice(0, -1).join("/");
+    location.reload();
   }
 }
 
-async function doMovePath(fileUrl) {
+function normalizeMovePath(path) {
+  const trimmed = path.replace(/\/+$/, "");
+  return trimmed || "/";
+}
+
+async function doMovePath(fileUrl, sourceIsDir) {
   const fileUrlObj = new URL(fileUrl);
 
   const prefix = DATA.uri_prefix.slice(0, -1);
 
-  const filePath = decodeURIComponent(fileUrlObj.pathname.slice(prefix.length));
+  const filePath = normalizeMovePath(decodeURIComponent(fileUrlObj.pathname.slice(prefix.length)));
 
   let newPath = prompt("Enter new path", filePath);
   if (!newPath) return;
-  if (!newPath.startsWith("/")) newPath = "/" + newPath;
+  if (!newPath.startsWith("/")) {
+    newPath = filePath.slice(0, filePath.lastIndexOf("/") + 1) + newPath;
+  }
+  newPath = normalizeMovePath(newPath);
   if (filePath === newPath) return;
-  const newFileUrl = fileUrlObj.origin + prefix + newPath.split("/").map(encodeURIComponent).join("/");
+  const encodePath = path => path.split("/").map(encodeURIComponent).join("/");
+  const sourceName = filePath.split("/").pop();
+  let targetPath = newPath;
+  let targetUrl = fileUrlObj.origin + prefix + encodePath(targetPath);
 
   try {
     await checkAuth();
-    const res1 = await fetch(newFileUrl, {
-      method: "HEAD",
-    });
-    if (res1.status === 200) {
-      if (!confirm("Override existing file?")) {
-        return;
+    let appended = false;
+    while (true) {
+      const res = await fetch(fileUrl, {
+        method: "MOVE",
+        headers: {
+          "Destination": targetUrl,
+          "Overwrite": "F",
+        }
+      });
+      try {
+        await assertResOK(res);
+        return targetUrl;
+      } catch (err) {
+        if (err.code !== "destination-exists") throw err;
+        if (err.destinationIsDir && !appended) {
+          targetPath = targetPath.endsWith("/") ? `${targetPath}${sourceName}` : `${targetPath}/${sourceName}`;
+          targetPath = normalizeMovePath(targetPath);
+          if (filePath === targetPath) return;
+          targetUrl = fileUrlObj.origin + prefix + encodePath(targetPath);
+          appended = true;
+          continue;
+        }
+        if (sourceIsDir !== err.destinationEntryIsDir) {
+          alert(`Cannot move \`${filePath}\` to \`${targetPath}\`: source and destination types do not match`);
+          return;
+        }
+        if (!confirm(err.destinationEntryIsDir ? "Override existing directory?" : "Override existing file?")) {
+          return;
+        }
+        const res2 = await fetch(fileUrl, {
+          method: "MOVE",
+          headers: {
+            "Destination": targetUrl,
+            "Overwrite": "T",
+          }
+        });
+        await assertResOK(res2);
+        return targetUrl;
       }
     }
-    const res2 = await fetch(fileUrl, {
-      method: "MOVE",
-      headers: {
-        "Destination": newFileUrl,
-      }
-    });
-    await assertResOK(res2);
-    return newFileUrl;
   } catch (err) {
-    alert(`Cannot move \`${filePath}\` to \`${newPath}\`, ${err.message}`);
+    if (err.code === "readonly-descendant") {
+      alert(`Cannot move \`${filePath}\`: the directory contains read-only entries`);
+    } else if (err.code === "upload-disabled" || err.code === "delete-disabled") {
+      alert(`Cannot move \`${filePath}\`: moving is disabled`);
+    } else if (err.code === "destination-exists") {
+      alert(`Cannot move \`${filePath}\` to \`${targetPath}\`: destination already exists`);
+    } else {
+      alert(`Cannot move \`${filePath}\` to \`${targetPath}\`, ${err.message}`);
+    }
   }
 }
 
@@ -731,25 +1184,58 @@ async function doMovePath(fileUrl) {
  */
 async function saveChange() {
   try {
-    await fetch(baseUrl(), {
+    await checkAuth();
+    const headers = DATA.kind == "New" ? { "If-None-Match": "*" } : {};
+    const res = await fetch(baseUrl(), {
       method: "PUT",
+      headers,
       body: $editor.value,
     });
-    location.reload();
+    await assertResOK(res);
+    if (DATA.kind == "New") {
+      location.href = baseUrl() + (DATA.allow_delete ? "?edit" : "?view");
+    } else {
+      location.reload();
+    }
   } catch (err) {
-    alert(`Failed to save file, ${err.message}`);
+    const name = baseName(baseUrl());
+    if (err.code === "precondition-failed" && DATA.kind == "New") {
+      alert(`Cannot create file \`${name}\`: it already exists`);
+    } else if (err.code === "delete-disabled") {
+      if (DATA.kind == "New") {
+        alert(`Cannot create file \`${name}\`: it already exists`);
+      } else {
+        alert(`Cannot save file \`${name}\`: overwriting is disabled`);
+      }
+    } else if (err.code === "upload-disabled") {
+      alert(`Cannot save file \`${name}\`: upload is disabled`);
+    } else {
+      alert(`Failed to save file, ${err.message}`);
+    }
   }
 }
 
-async function checkAuth() {
+async function checkAuth(variant) {
   if (!DATA.auth) return;
-  const res = await fetch(baseUrl(), {
-    method: "WRITEABLE",
+  const qs = variant ? `?${variant}` : "";
+  const res = await fetch(baseUrl() + qs, {
+    method: "CHECKAUTH",
   });
   await assertResOK(res);
-  document.querySelector(".login-btn").classList.add("hidden");
-  $userBtn.classList.remove("hidden");
-  $userName.textContent = "";
+  $loginBtn.classList.add("hidden");
+  $logoutBtn.classList.remove("hidden");
+  $userName.textContent = await res.text();
+}
+
+function logout() {
+  if (!DATA.auth) return;
+  const url = baseUrl();
+  const xhr = new XMLHttpRequest();
+  xhr.open("LOGOUT", url, true, DATA.user);
+  xhr.onload = () => {
+    location.href = url;
+  }
+  xhr.send();
 }
 
 /**
@@ -764,24 +1250,49 @@ async function createFolder(name) {
       method: "MKCOL",
     });
     await assertResOK(res);
-    location.href = url;
+    location.href = url.endsWith("/") ? url : url + "/";
   } catch (err) {
-    alert(`Cannot create folder \`${name}\`, ${err.message}`);
+    if (err.code === "already-exists") {
+      alert(`Cannot create folder \`${name}\`: it already exists`);
+    } else if (err.code === "upload-disabled") {
+      alert(`Cannot create folder \`${name}\`: upload is disabled`);
+    } else {
+      alert(`Cannot create folder \`${name}\`, ${err.message}`);
+    }
   }
 }
 
 async function createFile(name) {
+  if (name.endsWith("/")) {
+    return createFolder(name);
+  }
   const url = newUrl(name);
   try {
     await checkAuth();
     const res = await fetch(url, {
-      method: "PUT",
-      body: "",
+      method: "PROPFIND",
+      headers: { Depth: "0" },
     });
-    await assertResOK(res);
-    location.href = url + "?edit";
+    if (res.status === 207) {
+      alert(`Cannot create file \`${name}\`: it already exists`);
+      return;
+    }
+    if (res.status !== 404) {
+      await assertResOK(res);
+    }
+    const editorRes = await fetch(`${url}?edit&new`, {
+      method: "HEAD",
+    });
+    if (!editorRes.ok) {
+      await assertResOK(editorRes);
+    }
+    location.href = `${url}?edit&new`;
   } catch (err) {
-    alert(`Cannot create file \`${name}\`, ${err.message}`);
+    if (err.code === "upload-disabled") {
+      alert(`Cannot create file \`${name}\`: upload is disabled`);
+    } else {
+      alert(`Cannot create file \`${name}\`, ${err.message}`);
+    }
   }
 }
 
@@ -815,7 +1326,7 @@ function newUrl(name) {
 }
 
 function baseUrl() {
-  return location.href.split('?')[0];
+  return location.href.split(/[?#]/)[0];
 }
 
 function baseName(url) {
@@ -829,7 +1340,7 @@ function extName(filename) {
     return '';
   }
 
-  return filename.substring(dotIndex);
+  return filename.substring(dotIndex).toLowerCase();
 }
 
 function getPathSvg(path_type) {
@@ -860,32 +1371,39 @@ function padZero(value, size) {
   return ("0".repeat(size) + value).slice(-1 * size);
 }
 
-function formatSize(size) {
-  if (size == null) return [0, "B"];
+function formatDirSize(size) {
+  const unit = size === 1 ? "item" : "items";
+  const num = size >= MAX_SUBPATHS_COUNT ? `>${MAX_SUBPATHS_COUNT - 1}` : `${size}`;
+  return ` ${num} ${unit}`;
+}
+
+function formatFileSize(size, unit) {
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  if (size == 0) return [0, "B"];
-  const i = parseInt(Math.floor(Math.log(size) / Math.log(1024)));
-  let ratio = 1;
-  if (i >= 3) {
-    ratio = 100;
-  }
-  return [Math.round(size * ratio / Math.pow(1024, i), 2) / ratio, sizes[i]];
+  const i = Math.max(0, unit ? sizes.indexOf(unit) : (size > 0 ? parseInt(Math.floor(Math.log(size) / Math.log(1024))) : 0));
+  const raw = size > 0 ? size / Math.pow(1024, i) : 0;
+  if (i === 0) return [Math.round(raw), "B"];
+  return [raw.toFixed(1), sizes[i]];
 }
 
 function formatDuration(seconds) {
+  if (!isFinite(seconds) || seconds <= 0) return "--:--";
   seconds = Math.ceil(seconds);
   const h = Math.floor(seconds / 3600);
   const m = Math.floor((seconds - h * 3600) / 60);
   const s = seconds - h * 3600 - m * 60;
-  return `${padZero(h, 2)}:${padZero(m, 2)}:${padZero(s, 2)}`;
+  if (h > 0) return `${padZero(h, 2)}:${padZero(m, 2)}:${padZero(s, 2)}`;
+  return `${padZero(m, 2)}:${padZero(s, 2)}`;
+}
+
+function formatUploadSize(uploaded, total) {
+  const unit = formatFileSize(total)[1];
+  const [uploadedValue] = formatFileSize(uploaded, unit);
+  const [totalValue] = formatFileSize(total, unit);
+  return `${uploadedValue}/${totalValue} ${unit}`;
 }
 
 function formatPercent(percent) {
-  if (percent > 10) {
-    return percent.toFixed(1) + "%";
-  } else {
-    return percent.toFixed(2) + "%";
-  }
+  return Math.round(percent) + "%";
 }
 
 function encodedStr(rawStr) {
@@ -896,7 +1414,13 @@ function encodedStr(rawStr) {
 
 async function assertResOK(res) {
   if (!(res.status >= 200 && res.status < 300)) {
-    throw new Error(await res.text() || `Invalid status ${res.status}`);
+    const text = await res.text();
+    const status = res.statusText ? `${res.status} ${res.statusText}` : `Invalid status ${res.status}`;
+    const err = new Error(text || status);
+    err.code = res.headers.get("x-dufs-error-code");
+    err.destinationIsDir = res.headers.get("x-dufs-destination-is-dir") === "true";
+    err.destinationEntryIsDir = res.headers.get("x-dufs-destination-entry-is-dir") === "true";
+    throw err;
   }
 }
 
@@ -909,4 +1433,23 @@ function getEncoding(contentType) {
     }
   }
   return 'utf-8';
+}
+
+// Parsing base64 strings with Unicode characters
+function decodeBase64(base64String) {
+  const binString = atob(base64String);
+  const len = binString.length;
+  const bytes = new Uint8Array(len);
+  const arr = new Uint32Array(bytes.buffer, 0, Math.floor(len / 4));
+  let i = 0;
+  for (; i < arr.length; i++) {
+    arr[i] = binString.charCodeAt(i * 4) |
+      (binString.charCodeAt(i * 4 + 1) << 8) |
+      (binString.charCodeAt(i * 4 + 2) << 16) |
+      (binString.charCodeAt(i * 4 + 3) << 24);
+  }
+  for (i = i * 4; i < len; i++) {
+    bytes[i] = binString.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
 }

@@ -65,8 +65,9 @@ Options:
       --allow-upload         Allow upload files/folders
       --allow-delete         Allow delete files/folders
       --allow-search         Allow search files/folders
-      --allow-symlink        Allow symlink to files/folders outside root directory
-      --allow-archive        Allow zip archive generation
+      --allow-archive        Allow download folders as archive file
+      --allow-hash           Allow ?hash query to get file sha256 hash
+      --external-symlinks    Follow symlinks to targets outside the serve root
       --enable-cors          Enable CORS, sets `Access-Control-Allow-Origin: *`
       --render-index         Serve index.html when requesting a directory, returns 404 if not found index.html
       --render-try-index     Serve index.html when requesting a directory, returns directory listing if not found index.html
@@ -75,6 +76,7 @@ Options:
       --log-format <format>  Customize http log format
       --log-file <file>      Specify the file to save logs to, other than stdout/stderr
       --compress <level>     Set zip compress level [default: low] [possible values: none, low, medium, high]
+      --set <key=value>      Set advanced options, e.g. --set sort=mtime --set order=desc (`--set help` to list)
       --completions <shell>  Print shell completion script for <shell> [possible values: bash, elvish, fish, powershell, zsh]
       --tls-cert <path>      Path to an SSL/TLS certificate to serve with HTTPS
       --tls-key <path>       Path to the SSL/TLS certificate's private key
@@ -216,8 +218,14 @@ dd skip=$upload_offset if=file status=none ibs=1 | \
   curl -X PATCH -H "X-Update-Range: append" --data-binary @- http://127.0.0.1:5000/file
 ```
 
+Health checks
+
+```sh
+curl http://127.0.0.1:5000/__dufs__/health
+```
+
 <details>
-<summary><h2>Advanced topics</h2></summary>
+<summary><h2>Advanced Topics</h2></summary>
 
 ### Access Control
 
@@ -238,29 +246,64 @@ dufs -a user:pass@/:rw,/dir1 -a @/
 - `-a user:pass@/:rw,/dir1`: `user` has read-write permissions for `/*`, has read-only permissions for `/dir1/*`.
 - `-a @/`: All paths is publicly accessible, everyone can view/download it.
 
-> There are no restrictions on using ':' and '@' characters in a password. For example, `user:pa:ss@1@/:rw` is valid, the password is `pa:ss@1`.
+Recursive operations respect nested rules: deleting or moving a directory is refused when its subtree contains a path with stricter permissions. An account with `:rw` on `/` can therefore not remove or relocate a child that is restricted to `:ro` through `DELETE /` or a directory `MOVE`. Such a refusal returns `403 Forbidden` with `X-Dufs-Error-Code: readonly-descendant`; a plain permission denial returns `X-Dufs-Error-Code: forbidden`.
+
+**Auth permissions are restricted by dufs global permissions.** If dufs does not enable upload permissions via `--allow-upload`, then the account will not have upload permissions even if it is granted `read-write`(`:rw`) permissions.
+
+Permissions are evaluated against both the request path and the canonical path it resolves to through symbolic links; a link cannot grant more access than its target. See [SECURITY.md](SECURITY.md) for the detailed rules.
 
 #### Hashed Password
 
 DUFS supports the use of sha-512 hashed password.
 
-Create hashed password
+Create hashed password:
 
-```
-$ mkpasswd  -m sha-512 -s
-Password: 123456 
+```sh
+$ openssl passwd -6 123456 # or `mkpasswd -m sha-512 123456`
 $6$tWMB51u6Kb2ui3wd$5gVHP92V9kZcMwQeKTjyTRgySsYJu471Jb1I6iHQ8iZ6s07GgCIO69KcPBRuwPE5tDq05xMAzye0NxVKuJdYs/
 ```
 
-Use hashed password
-```
+Use hashed password:
+
+```sh
 dufs -a 'admin:$6$tWMB51u6Kb2ui3wd$5gVHP92V9kZcMwQeKTjyTRgySsYJu471Jb1I6iHQ8iZ6s07GgCIO69KcPBRuwPE5tDq05xMAzye0NxVKuJdYs/@/:rw'
 ```
+> The hashed password contains `$6`, which can expand to a variable in some shells, so you have to use **single quotes** to wrap it.
 
 Two important things for hashed passwords:
 
 1. Dufs only supports sha-512 hashed passwords, so ensure that the password string always starts with `$6$`.
 2. Digest authentication does not function properly with hashed passwords.
+
+#### Digest Nonce Secret
+
+Digest authentication challenges are signed with a dedicated secret, separate from the share-token secret. Configure it with `--set nonce-secret=<secret>`, `DUFS_SET="nonce-secret=<secret>"`, or `nonce-secret` under `set:` in the configuration file.
+
+If no secret is configured, a random secret is generated at startup. Digest nonces are then valid only until they expire according to `digest-auth-timeout` (default 1h), and restarting the process invalidates all existing nonces because the generated secret changes; they also cannot be verified by other instances. Configure the same long random secret on every instance when Digest challenges need to survive restarts or work across multiple replicas. Keep the `digest-auth-timeout` setting consistent and synchronize clocks across instances. Changing the secret invalidates existing nonce challenges.
+
+Use a long random secret and do not reuse it across environments. Because a nonce challenge is returned to unauthenticated clients, a weak secret can be guessed offline from the challenge.
+
+#### Share Token
+
+Create a share token for a file with `?tokengen` to allow temporary access to that file without credentials:
+
+```sh
+# Generate a token (requires authentication)
+TOKEN=$(curl -sS -u admin:admin 'http://127.0.0.1:5000/file.txt?tokengen')
+
+# Access the file with the token, no credentials required
+curl "http://127.0.0.1:5000/file.txt?token=$TOKEN"
+```
+
+- **Scope**: valid only for GET/HEAD requests to that exact path; cannot create new tokens.
+- **Derivation**:
+  ```text
+  secret_hash = SHA-256("dufs-tokengen-secret-v1\0" + secret)
+  signing_key = SHA-256("dufs-tokengen-key-v1\0" + secret_hash + len(user) + user + len(pass) + pass)
+  sig   = Ed25519-Sign(signing_key, path + ":" + exp)
+  token = hex(sig + exp + user)
+  ```
+- **Secret**: configure with `--set tokengen-secret=<secret>`, `DUFS_SET="tokengen-secret=<secret>"`, or `tokengen-secret` under `set:`. A random secret is generated at startup if omitted; changing the secret or the account password invalidates existing tokens.
 
 
 ### Hide Paths
@@ -295,9 +338,16 @@ The log format can use following variables.
 | $http_       | arbitrary request header field. examples: $http_user_agent, $http_referer |
 
 
-The default log format is `'$remote_addr "$request" $status'`.
+The default log format is `'$time_iso8601 $log_level - $remote_addr "$request" $status`.
 ```
 2022-08-06T06:59:31+08:00 INFO - 127.0.0.1 "GET /" 200
+```
+
+A json log format is also supported.
+```
+dufs --log-format '{"time":"$time_local","addr":"$remote_addr","uri":"$request_uri", "method":"$request_method","status":$status}'
+
+{"time":"2022-08-06T06:59:31+08:00","addr":"127.0.0.1","uri":"/", "method":"GET","status":200}
 ```
 
 Disable http log
@@ -337,8 +387,9 @@ All options can be set using environment variables prefixed with `DUFS_`.
     --allow-upload          DUFS_ALLOW_UPLOAD=true
     --allow-delete          DUFS_ALLOW_DELETE=true
     --allow-search          DUFS_ALLOW_SEARCH=true
-    --allow-symlink         DUFS_ALLOW_SYMLINK=true
     --allow-archive         DUFS_ALLOW_ARCHIVE=true
+    --allow-hash            DUFS_ALLOW_HASH=true
+    --external-symlinks     DUFS_EXTERNAL_SYMLINKS=true
     --enable-cors           DUFS_ENABLE_CORS=true
     --render-index          DUFS_RENDER_INDEX=true
     --render-try-index      DUFS_RENDER_TRY_INDEX=true
@@ -347,6 +398,7 @@ All options can be set using environment variables prefixed with `DUFS_`.
     --log-format <format>   DUFS_LOG_FORMAT=""
     --log-file <file>       DUFS_LOG_FILE=./dufs.log
     --compress <compress>   DUFS_COMPRESS=low
+    --set <key=value>       DUFS_SET="sort=mtime,order=desc"
     --tls-cert <path>       DUFS_TLS_CERT=cert.pem
     --tls-key <path>        DUFS_TLS_KEY=key.pem
 ```
@@ -374,8 +426,9 @@ allow-all: false
 allow-upload: true
 allow-delete: true
 allow-search: true
-allow-symlink: true
+external-symlinks: true
 allow-archive: true
+allow-hash: true
 enable-cors: true
 render-index: true
 render-try-index: true
@@ -384,9 +437,62 @@ assets: ./assets/
 log-format: '$remote_addr "$request" $status $http_user_agent'
 log-file: ./dufs.log
 compress: low
+set:
+  sort: name
+  order: asc
+  token-expiration: 3d
+  digest-auth-timeout: 1h
+  tokengen-secret: change-me-to-a-long-random-string
+  nonce-secret: change-me-to-another-long-random-string
+  upload-concurrency: 1
+  edit-max-size: 4m
+  resumable-upload-min-size: 20m
+  search-max-results: 0
+  search-max-entries: 0
+  search-timeout: 0
 tls-cert: tests/data/cert.pem
 tls-key: tests/data/key_pkcs1.pem
 ```
+
+### Advanced Settings
+
+Advanced settings can be set without adding dedicated CLI flags:
+
+- CLI: `--set key=value` (repeatable, or comma-separated)
+- Environment: `DUFS_SET="key=value,key2=value2"`
+- Configuration file: under the `set:` block
+
+```sh
+dufs -A --set sort=mtime --set order=desc --set token-expiration=7d --set upload-concurrency=4 /data
+dufs --set sort=size,order=desc /data
+dufs --set help  # list all advanced settings
+```
+
+| key | default | description |
+| --- | --- | --- |
+| `sort` | `name` | Default directory listing sort: `name`, `mtime`, `size` |
+| `order` | `asc` | Default directory listing order: `asc`, `desc` |
+| `token-expiration` | `3d` | Share token expiration time |
+| `digest-auth-timeout` | `1h` | Digest auth nonce timeout |
+| `tokengen-secret` | none | Share token signing secret; random per start if omitted |
+| `nonce-secret` | none | Digest auth nonce signing secret; random per start if omitted |
+| `upload-concurrency` | `1` | Max concurrent browser uploads |
+| `edit-max-size` | `4m` | Max editable text file size |
+| `resumable-upload-min-size` | `20m` | Min size to retain failed uploads for resuming |
+| `search-max-results` | `0` | Max search results returned; `0` for unlimited |
+| `search-max-entries` | `0` | Max directory entries visited by a search; `0` for unlimited |
+| `search-timeout` | `0` | Max search duration; `0` for unlimited |
+| `max-connections` | `1024` | Max simultaneous connections across all listeners; `0` for unlimited |
+| `header-read-timeout` | `30s` | Max duration to detect protocol and read HTTP/1 request headers; `0` to disable |
+| `tls-handshake-timeout` | `10s` | Max duration of TLS handshake; `0` to disable |
+
+Durations use units `ms`/`s`/`m`/`h`/`d` and may be combined, e.g. `3d`, `8h`, `5m30s`.
+Sizes use units `b`/`k`/`m`/`g`/`t` (1024-based), e.g. `4m`, `20m`, `1g`.
+Search limits are disabled by default. When a configured limit is reached, the search stops immediately and responses mark the result as possibly incomplete (`search_truncated` / `search_truncated_reason` in JSON and embedded page data, `X-Dufs-Search-Truncated` header, and a notice in the UI). This marker means the search stopped at a configured limit, not that an omitted match is known to exist; for example, reaching `search-max-results` marks the response even if the directory contains exactly that many matches.
+
+Advanced keys must be placed under `set:` in the configuration file; using them as top-level keys is reported as an error.
+
+Request query parameters such as `?sort=size&order=desc` still override the configured sort default for that request.
 
 ### Customize UI
 
@@ -396,18 +502,25 @@ Dufs allows users to customize the UI with your own assets.
 dufs --assets my-assets-dir/
 ```
 
+> If you only need to make slight adjustments to the current UI, you copy dufs's [assets](https://github.com/sigoden/dufs/tree/main/assets) directory and modify it accordingly. The current UI doesn't use any frameworks, just plain HTML/JS/CSS. As long as you have some basic knowledge of web development, it shouldn't be difficult to modify.
+
 Your assets folder must contains a `index.html` file.
 
 `index.html` can use the following placeholder variables to retrieve internal data.
 
 - `__INDEX_DATA__`: directory listing data
 - `__ASSETS_PREFIX__`: assets url prefix
+- `__PATH_PREFIX__`: path prefix
+
+> A customized 404.html page is also supported.
+
+Third-party Web UI projects can be found via the [`dufs-webui`](https://github.com/search?q=topic%3Adufs-webui&type=repositories) topic on GitHub, such as [dufs-material-assets](https://github.com/TransparentLC/dufs-material-assets).
 
 </details>
 
 ## License
 
-Copyright (c) 2022-2024 dufs-developers.
+Copyright (c) 2022-2027 dufs-developers.
 
 dufs is made available under the terms of either the MIT License or the Apache License 2.0, at your option.
 
