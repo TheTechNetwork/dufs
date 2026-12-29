@@ -12,6 +12,11 @@ impl Server {
         ensure_path_parent(path).await?;
         let (mut file, status) = match upload_offset {
             None => {
+                // RFC 9110 §9.3.4: 201 only when creating a new resource;
+                // overwriting an existing representation is 204. Follow
+                // symlinks like File::create does so creating the target of a
+                // dangling symlink still counts as creating a resource.
+                let existed = fs::metadata(path).await.is_ok();
                 let file = if self.args.allow_delete {
                     fs::File::create(path).await
                 } else {
@@ -22,7 +27,14 @@ impl Server {
                         .await
                 };
                 match file {
-                    Ok(file) => (file, StatusCode::CREATED),
+                    Ok(file) => (
+                        file,
+                        if existed {
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::CREATED
+                        },
+                    ),
                     Err(err)
                         if !self.args.allow_delete
                             && err.kind() == io::ErrorKind::AlreadyExists =>
@@ -51,7 +63,7 @@ impl Server {
         pin_mut!(body_reader);
 
         let ret = io::copy(&mut body_reader, &mut file).await;
-        let size = fs::metadata(path).await.map_or(0, |v| v.len());
+        let size = file.metadata().await.map_or(0, |v| v.len());
         if ret.is_err() {
             if upload_offset.is_none() && size < self.args.set.resumable_upload_min_size {
                 let _ = tokio::fs::remove_file(&path).await;
@@ -98,7 +110,7 @@ impl Server {
             user: ctx.user.clone(),
             editable,
         };
-        self.render_edit_page(&edit_data, ctx.head_only, res)
+        self.render_edit_page(&edit_data, ctx.method, res)
     }
 
     pub(crate) async fn handle_new_file(
@@ -131,6 +143,6 @@ impl Server {
             user: ctx.user.clone(),
             editable: true,
         };
-        self.render_edit_page(&edit_data, ctx.head_only, res)
+        self.render_edit_page(&edit_data, ctx.method, res)
     }
 }

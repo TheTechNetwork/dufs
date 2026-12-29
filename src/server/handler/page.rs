@@ -28,7 +28,7 @@ impl Server {
             false
         };
         if index_readable {
-            self.handle_send_file(&index_path, ctx.headers, ctx.head_only, res)
+            self.handle_send_file(&index_path, ctx.headers, ctx.method, res)
                 .await?;
         } else if self.args.render_try_index {
             self.handle_list_dir(path, true, ctx, res).await?;
@@ -59,7 +59,7 @@ impl Server {
                     .guard_root_contained(&index_path, RootGuardMode::Target)
                     .await
             {
-                self.handle_send_file(&index_path, ctx.headers, ctx.head_only, res)
+                self.handle_send_file(&index_path, ctx.headers, ctx.method, res)
                     .await?;
                 return Ok(());
             }
@@ -75,7 +75,7 @@ impl Server {
     ) -> Result<()> {
         if let Some(error_page) = &self.args.error_page {
             if !ctx.query.flag("noscript") {
-                self.handle_send_error_page(error_page, ctx.head_only, res)
+                self.handle_send_error_page(error_page, ctx.method, res)
                     .await?;
                 *res.status_mut() = StatusCode::NOT_FOUND;
                 return Ok(());
@@ -88,11 +88,12 @@ impl Server {
     pub(crate) async fn handle_send_error_page(
         &self,
         path: &Path,
-        head_only: bool,
+        method: &Method,
         res: &mut Response,
     ) -> Result<()> {
+        let head_only = is_head_only(method);
         let html = fs::read_to_string(path).await?;
-        let output = self.render_html(&html);
+        let output = render_html_template(&html, &self.args.uri_prefix, &self.assets_prefix);
         res.headers_mut()
             .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
         res.headers_mut()
@@ -110,26 +111,17 @@ impl Server {
         Ok(())
     }
 
-    pub(crate) fn render_html(&self, html: &str) -> String {
-        html.replace(
-            "__ASSETS_PREFIX__",
-            &format!("{}{}", self.args.uri_prefix, self.assets_prefix),
-        )
-        .replace("__PATH_PREFIX__", &self.args.uri_prefix)
-    }
-
     pub(crate) fn render_edit_page(
         &self,
         data: &EditData,
-        head_only: bool,
+        method: &Method,
         res: &mut Response,
     ) -> Result<()> {
+        let head_only = is_head_only(method);
         res.headers_mut()
             .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
         let index_data = STANDARD.encode(serde_json::to_string(data)?);
-        let output = self
-            .render_html(&self.html)
-            .replace("__INDEX_DATA__", &index_data);
+        let output = self.html.replace("__INDEX_DATA__", &index_data);
         res.headers_mut()
             .typed_insert(ContentLength(output.len() as u64));
         res.headers_mut()
@@ -163,18 +155,21 @@ impl Server {
             let output = paths
                 .into_iter()
                 .map(|v| {
-                    let displayname = escape_str_pcdata(&v.name);
                     if v.is_dir() {
-                        format!("{}/\n", displayname)
+                        format!("{}/\n", v.name)
                     } else {
-                        format!("{}\n", displayname)
+                        format!("{}\n", v.name)
                     }
                 })
                 .collect::<Vec<String>>()
                 .join("");
             res.headers_mut()
-                .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
-            if ctx.head_only {
+                .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
+            res.headers_mut().insert(
+                "x-content-type-options",
+                HeaderValue::from_static("nosniff"),
+            );
+            if ctx.head_only() {
                 // HEAD skips listing/search, so the generated output does not
                 // represent the GET body. Omit Content-Length instead of
                 // advertising a mismatched one.
@@ -222,8 +217,7 @@ impl Server {
                 .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
 
             let index_data = STANDARD.encode(serde_json::to_string(&data)?);
-            self.render_html(&self.html)
-                .replace("__INDEX_DATA__", &index_data)
+            self.html.replace("__INDEX_DATA__", &index_data)
         };
         res.headers_mut()
             .typed_insert(CacheControl::new().with_no_cache());
@@ -231,7 +225,7 @@ impl Server {
             "x-content-type-options",
             HeaderValue::from_static("nosniff"),
         );
-        if ctx.head_only {
+        if ctx.head_only() {
             // HEAD skips listing/search, so the generated output does not
             // represent the GET body. Omit Content-Length instead of
             // advertising a mismatched one.

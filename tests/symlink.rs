@@ -663,7 +663,7 @@ fn move_retarget_denied(
             format!("{}public/staging/renamed", server.url()),
         )
         .send()?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     let resp = fetch!(
         b"GET",
         format!("{}public/staging/renamed/benign.txt", server.url())
@@ -714,7 +714,8 @@ fn symlink_outside_root_follows_request_path(
         .basic_auth("alice", Some("alice"))
         .body("through-link")
         .send()?;
-    assert_eq!(resp.status(), 201);
+    // Existing target file is overwritten, not created.
+    assert_eq!(resp.status(), 204);
     assert_eq!(
         std::fs::read_to_string(outside.path().join("secret.txt"))?,
         "through-link"
@@ -743,14 +744,11 @@ fn zip_follows_symlink_target_rules(
         .basic_auth("alice", Some("alice"))
         .send()?;
     assert_eq!(resp.status(), 200);
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(resp.bytes()?))?;
-    let mut names = vec![];
-    for index in 0..archive.len() {
-        names.push(archive.by_index(index)?.name()?.to_string());
-    }
-    assert!(names.iter().any(|name| name == "legit.txt"));
-    assert!(names.iter().any(|name| name == "secret-link"));
-    assert!(!names.iter().any(|name| name.starts_with("loop-")));
+    let entries = utils::read_zip_entries(&resp.bytes()?)?;
+    let mut names: Vec<&str> = entries.keys().map(String::as_str).collect();
+    names.sort();
+    assert_eq!(names, ["legit.txt", "secret-link"]);
+    assert_eq!(entries["legit.txt"], b"LEGIT");
     Ok(())
 }
 
@@ -1156,7 +1154,7 @@ fn move_symlink_through_symlink_parent_allows_canonical_link_override(
             format!("{}public/alias/renamed", server.url()),
         )
         .send()?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     assert!(std::fs::symlink_metadata(server.path().join("private/link")).is_err());
     assert!(server.path().join("private/renamed").is_symlink());
     assert_eq!(
@@ -1318,7 +1316,7 @@ fn listing_through_symlink_respects_explicit_target_rules(
         .basic_auth("alice", Some("alice"))
         .body("updated")
         .send()?;
-    assert_eq!(resp.status(), 201);
+    assert_eq!(resp.status(), 204);
 
     let resp = fetch!(b"GET", format!("{}public/team/secret.txt", server.url()))
         .basic_auth("alice", Some("alice"))
@@ -1474,7 +1472,12 @@ fn move_dangling_symlink_case_only_rename(
         .header("Destination", format!("{}BROKEN", server.url()))
         .header("Overwrite", "T")
         .send()?;
-    assert_eq!(resp.status(), 204);
+    let expected = if utils::fs_folds_case(server.path()) {
+        204
+    } else {
+        201
+    };
+    assert_eq!(resp.status(), expected);
     let names: Vec<String> = std::fs::read_dir(server.path())?
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
@@ -1553,7 +1556,7 @@ fn dangling_symlink_entry_wildcard_preconditions(
         .header("Destination", &moved_url)
         .header("If-Match", "*")
         .send()?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     assert!(std::fs::symlink_metadata(server.path().join("move-me")).is_err());
     assert!(std::fs::symlink_metadata(server.path().join("moved"))?.is_symlink());
     Ok(())
@@ -1781,7 +1784,7 @@ fn moved_external_symlink_can_be_deleted(
         .header("Destination", format!("{}link", server.url()))
         .header("Overwrite", "T")
         .send()?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     assert!(std::fs::metadata(server.path().join("link")).is_ok());
 
     let resp = reqwest::blocking::get(format!("{}link", server.url()))?;
@@ -1864,7 +1867,7 @@ fn move_dangling_symlink_onto_unused_path_allowed(
         .header("Destination", format!("{}b", server.url()))
         .header("Overwrite", "T")
         .send()?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     assert!(std::fs::symlink_metadata(server.path().join("a")).is_err());
     assert!(std::fs::symlink_metadata(server.path().join("b"))?.is_symlink());
     Ok(())
@@ -1915,7 +1918,7 @@ fn move_directory_under_sibling_symlink_allowed(
         )
         .header("Overwrite", "T")
         .send()?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     assert!(std::fs::symlink_metadata(server.path().join("realdir")).is_err());
     assert_eq!(
         std::fs::read_to_string(server.path().join("other/sub/dir/file.txt"))?,
