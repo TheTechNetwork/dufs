@@ -1,7 +1,7 @@
 mod fixtures;
 mod utils;
 
-use fixtures::{server, Error, TestServer, BIN_FILE};
+use fixtures::{server, Error, TestServer, BIN_FILE, SPECIAL_CHARS_FILE};
 use rstest::rstest;
 use serde_json::Value;
 use utils::retrieve_edit_file;
@@ -348,24 +348,17 @@ fn get_dir_zip_preserves_names(
 }
 
 #[rstest]
-fn get_dir_search(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}?q={}", server.url(), "test.html"))?;
+#[case::allow_search(server(&["--allow-search"]), "test.html")]
+#[case::allow_all(server(&["-A"]), "test.html")]
+#[case::allow_all_bin_file(server(&["-A"]), BIN_FILE)]
+#[case::allow_all_special_chars_file(server(&["-A"]), SPECIAL_CHARS_FILE)]
+fn get_dir_search(#[case] server: TestServer, #[case] query: &str) -> Result<(), Error> {
+    let resp =
+        reqwest::blocking::get(format!("{}?q={}", server.url(), urlencoding::encode(query)))?;
     assert_eq!(resp.status(), 200);
     let mut paths = utils::retrieve_index_paths(&resp.text()?);
     paths.sort();
-    let expected = utils::expected_search_paths(server.path(), "test.html")?;
-    assert!(!expected.is_empty());
-    assert_eq!(paths, expected);
-    Ok(())
-}
-
-#[rstest]
-fn get_dir_search2(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}?q={BIN_FILE}", server.url()))?;
-    assert_eq!(resp.status(), 200);
-    let mut paths = utils::retrieve_index_paths(&resp.text()?);
-    paths.sort();
-    let expected = utils::expected_search_paths(server.path(), BIN_FILE)?;
+    let expected = utils::expected_search_paths(server.path(), query)?;
     assert!(!expected.is_empty());
     assert_eq!(paths, expected);
     Ok(())
@@ -520,13 +513,6 @@ fn hash_file(#[with(&["--allow-hash"])] server: TestServer) -> Result<(), Error>
 }
 
 #[rstest]
-fn no_hash_file(server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}index.html?hash", server.url()))?;
-    assert_eq!(resp.status(), 403);
-    Ok(())
-}
-
-#[rstest]
 fn get_file_404(server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}404", server.url()))?;
     assert_eq!(resp.status(), 404);
@@ -539,13 +525,23 @@ fn get_file_404(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn get_file_emoji_path(server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}{BIN_FILE}", server.url()))?;
+fn get_file_content_disposition_non_ascii_and_reserved_chars(
+    server: TestServer,
+) -> Result<(), Error> {
+    let resp = reqwest::blocking::get(format!(
+        "{}{}",
+        server.url(),
+        utils::encode_uri(SPECIAL_CHARS_FILE)
+    ))?;
     assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("content-disposition").unwrap(),
-        "inline; filename=\"😀.bin\"; filename*=UTF-8''%F0%9F%98%80.bin"
+    let disposition = resp.headers().get("content-disposition").unwrap();
+    let expected = format!(
+        "inline; filename=\"{}\"; filename*=UTF-8''{}",
+        SPECIAL_CHARS_FILE,
+        utils::encode_uri(SPECIAL_CHARS_FILE)
     );
+    assert_eq!(disposition, expected.as_str());
+    assert_eq!(resp.text()?, SPECIAL_CHARS_FILE);
     Ok(())
 }
 
@@ -584,34 +580,28 @@ fn get_file_content_disposition_escapes_quotes(server: TestServer) -> Result<(),
 }
 
 #[rstest]
-fn get_file_edit(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}index.html?edit", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    let editable = retrieve_edit_file(&resp.text().unwrap()).unwrap();
-    assert!(editable);
-    Ok(())
-}
-
-#[rstest]
-fn get_file_edit_bin(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}{BIN_FILE}?edit", server.url())).send()?;
+#[case(&[] as &[&str], "index.html", true)]
+#[case(&[], BIN_FILE, false)]
+#[case(&[], SPECIAL_CHARS_FILE, true)]
+#[case(&["--set", "edit-max-size=10b"], "index.html", false)]
+fn get_file_edit(
+    #[case] args: &[&str],
+    #[case] file: &str,
+    #[case] editable: bool,
+) -> Result<(), Error> {
+    let server = server(args);
+    let resp = fetch!(
+        b"GET",
+        format!("{}{}?edit", server.url(), utils::encode_uri(file))
+    )
+    .send()?;
     assert_eq!(resp.status(), 200);
     let body = resp.text()?;
-    let editable = retrieve_edit_file(&body).unwrap();
-    assert!(!editable);
-    let json = utils::retrieve_json(&body).unwrap();
-    assert_eq!(json["kind"].as_str(), Some("Edit"));
-    Ok(())
-}
-
-#[rstest]
-fn get_file_edit_max_size(
-    #[with(&["--set", "edit-max-size=10b"])] server: TestServer,
-) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}index.html?edit", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    let editable = retrieve_edit_file(&resp.text().unwrap()).unwrap();
-    assert!(!editable);
+    assert_eq!(retrieve_edit_file(&body), Some(editable));
+    if file == BIN_FILE {
+        let json = utils::retrieve_json(&body).unwrap();
+        assert_eq!(json["kind"].as_str(), Some("Edit"));
+    }
     Ok(())
 }
 
@@ -633,47 +623,18 @@ fn head_file_404(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn options_dir(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"OPTIONS", format!("{}index.html", server.url())).send()?;
+#[case::default(&[] as &[&str], "index.html", "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT")]
+#[case::readwrite(&["-A"], "index.html", "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE")]
+#[case::existing_dir(&["-A"], "dir1", "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,COPY,PROPPATCH,DELETE,MOVE")]
+#[case::missing_path(&["-A"], "missing", "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,MKCOL")]
+fn options(#[case] args: &[&str], #[case] path: &str, #[case] allow: &str) -> Result<(), Error> {
+    let server = server(args);
+    let resp = fetch!(b"OPTIONS", format!("{}{path}", server.url())).send()?;
     assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,LOCK,UNLOCK"
-    );
-    assert_eq!(resp.headers().get("dav").unwrap(), "1, 2, 3");
-    Ok(())
-}
-
-#[rstest]
-fn options_dir_readwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"OPTIONS", format!("{}index.html", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
-    );
-    Ok(())
-}
-
-#[rstest]
-fn options_existing_directory_readwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"OPTIONS", format!("{}dir1", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PROPPATCH,DELETE,MOVE,UNLOCK"
-    );
-    Ok(())
-}
-
-#[rstest]
-fn options_missing_path_readwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"OPTIONS", format!("{}missing", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,MKCOL"
-    );
+    assert_eq!(resp.headers().get("allow").unwrap(), allow);
+    if args.is_empty() {
+        assert_eq!(resp.headers().get("dav").unwrap(), "1, 3");
+    }
     Ok(())
 }
 
@@ -711,8 +672,11 @@ fn put_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn put_file_create_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let url = format!("{}xyz/file1", server.url());
+#[case(&["-A"], "xyz/file1")]
+#[case(&["--allow-upload"], "newdir/subdir/file1")]
+fn put_file_create_dir(#[case] args: &[&str], #[case] path: &str) -> Result<(), Error> {
+    let server = server(args);
+    let url = format!("{}{path}", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
     assert_eq!(resp.status(), 201);
     let resp = reqwest::blocking::get(url)?;
@@ -722,13 +686,194 @@ fn put_file_create_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error>
 }
 
 #[rstest]
-fn put_file_create_deep_dir(#[with(&["--allow-upload"])] server: TestServer) -> Result<(), Error> {
-    let url = format!("{}newdir/subdir/file1", server.url());
-    let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
-    assert_eq!(resp.status(), 201);
-    let resp = reqwest::blocking::get(url)?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.text()?, "abc");
+fn put_file_concurrent_create_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    // Keep parent scans busy so concurrent requests overlap while creating
+    // the same new directory (#882).
+    for index in 0..2000 {
+        std::fs::create_dir(server.path().join(format!("pad-{index:04}")))?;
+    }
+    let client = reqwest::blocking::Client::new();
+    let base_url = server.url();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let client = client.clone();
+                let base_url = base_url.clone();
+                scope.spawn(move || {
+                    let url = format!("{}newdir/file{index}", base_url);
+                    let resp = client.put(url).body("abc").send()?;
+                    Ok::<_, reqwest::Error>(resp.status())
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap()?, 201);
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(())
+}
+
+#[rstest]
+fn patch_concurrent_eof_range_appends(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    use std::io::{BufReader, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    std::fs::write(server.path().join("append.txt"), "base")?;
+    let body_len = 4096;
+    let clients = 6;
+    let mut streams = Vec::new();
+    let mut readers = Vec::new();
+    for index in 0..clients {
+        let stream = TcpStream::connect(("127.0.0.1", server.port()))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_nodelay(true)?;
+        let reader = BufReader::new(stream.try_clone()?);
+        let range = if index % 2 == 0 {
+            "bytes=4-".to_string()
+        } else {
+            "bytes=4-99999".to_string()
+        };
+        let head = format!(
+            "PATCH /append.txt HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\nX-Update-Range: {}\r\n\r\n",
+            server.port(),
+            body_len,
+            range
+        );
+        let mut stream = stream;
+        stream.write_all(head.as_bytes())?;
+        stream.flush()?;
+        streams.push(stream);
+        readers.push(reader);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    for (index, stream) in streams.iter_mut().enumerate() {
+        let byte = b'A' + index as u8;
+        let body = vec![byte; body_len];
+        stream.write_all(&body)?;
+        stream.flush()?;
+    }
+    for reader in readers.iter_mut() {
+        let (status, _) = utils::read_http_response_head(reader)?;
+        assert_eq!(status, 204);
+    }
+    let content = std::fs::read(server.path().join("append.txt"))?;
+    assert_eq!(content.len(), 4 + clients * body_len);
+    assert_eq!(&content[..4], b"base");
+    for index in 0..clients {
+        let byte = b'A' + index as u8;
+        assert_eq!(
+            content.iter().filter(|value| **value == byte).count(),
+            body_len
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn put_if_none_match_concurrent_dangling_symlink(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    use std::os::unix::fs::symlink;
+
+    let client = reqwest::blocking::Client::new();
+    let base_url = server.url();
+    for round in 0..20 {
+        let target = format!("dangling-target-{round}.txt");
+        let link = format!("dangling-link-{round}");
+        symlink(&target, server.path().join(&link))?;
+        let url = format!("{base_url}{link}");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let statuses = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|index| {
+                    let client = client.clone();
+                    let url = url.clone();
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        let body = format!("writer-{index}");
+                        barrier.wait();
+                        let resp = client
+                            .put(&url)
+                            .header("If-None-Match", "*")
+                            .body(body)
+                            .send()?;
+                        Ok::<_, reqwest::Error>((resp.status(), index))
+                    })
+                })
+                .collect();
+            let mut results = vec![];
+            for handle in handles {
+                results.push(handle.join().unwrap()?);
+            }
+            Ok::<_, Error>(results)
+        })?;
+        let created: Vec<_> = statuses
+            .iter()
+            .filter(|(status, _)| *status == 201)
+            .collect();
+        assert_eq!(created.len(), 1, "{statuses:?}");
+        for (status, _) in &statuses {
+            assert!(
+                *status == 201 || *status == 412,
+                "unexpected status {status}"
+            );
+        }
+        let winner = created[0].1;
+        let content = std::fs::read_to_string(server.path().join(&target))?;
+        assert_eq!(content, format!("writer-{winner}"));
+    }
+    Ok(())
+}
+
+#[rstest]
+fn put_if_none_match_concurrent_create(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let client = reqwest::blocking::Client::new();
+    let base_url = server.url();
+    for round in 0..20 {
+        let url = format!("{base_url}conditional-{round}");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let statuses = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|index| {
+                    let client = client.clone();
+                    let url = url.clone();
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        let body = format!("writer-{index}");
+                        barrier.wait();
+                        let resp = client
+                            .put(&url)
+                            .header("If-None-Match", "*")
+                            .body(body)
+                            .send()?;
+                        Ok::<_, reqwest::Error>((resp.status(), index))
+                    })
+                })
+                .collect();
+            let mut results = vec![];
+            for handle in handles {
+                results.push(handle.join().unwrap()?);
+            }
+            Ok::<_, Error>(results)
+        })?;
+        let created: Vec<_> = statuses
+            .iter()
+            .filter(|(status, _)| *status == 201)
+            .collect();
+        assert_eq!(created.len(), 1, "{statuses:?}");
+        for (status, _) in &statuses {
+            assert!(
+                *status == 201 || *status == 412,
+                "unexpected status {status}"
+            );
+        }
+        let winner = created[0].1;
+        let content = std::fs::read_to_string(server.path().join(format!("conditional-{round}")))?;
+        assert_eq!(content, format!("writer-{winner}"));
+    }
     Ok(())
 }
 
@@ -747,6 +892,48 @@ fn delete_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 204);
     let resp = reqwest::blocking::get(url)?;
     assert_eq!(resp.status(), 404);
+    Ok(())
+}
+
+#[rstest]
+fn delete_file_concurrent(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let client = reqwest::blocking::Client::new();
+    let base_url = server.url();
+    for round in 0..20 {
+        let name = format!("delete-race-{round}");
+        std::fs::write(server.path().join(&name), "data")?;
+        let url = format!("{base_url}{name}");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let statuses = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let client = client.clone();
+                    let url = url.clone();
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let resp = client.delete(&url).send()?;
+                        Ok::<_, reqwest::Error>(resp.status())
+                    })
+                })
+                .collect();
+            let mut statuses = vec![];
+            for handle in handles {
+                statuses.push(handle.join().unwrap()?);
+            }
+            Ok::<_, Error>(statuses)
+        })?;
+        // Some filesystems allow more than one concurrent unlink of the same
+        // name to report success, so require at least one 204 instead of
+        // exactly one.
+        assert!(statuses.iter().any(|status| *status == 204), "{statuses:?}");
+        for status in &statuses {
+            assert!(
+                *status == 204 || *status == 404,
+                "unexpected status {status} in {statuses:?}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -879,10 +1066,7 @@ fn resumable_upload_invalid_offset(
             .body(b"123".to_vec())
             .send()?;
         assert_eq!(resp.status(), 400);
-        assert_eq!(
-            resp.headers().get("x-dufs-error-code").unwrap(),
-            "invalid-upload-offset"
-        );
+        assert_eq!(utils::error_code(&resp).unwrap(), "invalid-upload-offset");
         let resp = reqwest::blocking::get(&url)?;
         assert_eq!(resp.text().unwrap(), "abc");
     }
@@ -918,5 +1102,37 @@ fn get_large_file_and_range_after_content_sniff(server: TestServer) -> Result<()
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.headers().get("content-length").unwrap(), "200000");
     assert_eq!(resp.text()?, "");
+    Ok(())
+}
+
+#[rstest]
+fn patch_requires_upload(server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"PATCH", format!("{}test.txt", server.url()))
+        .header("X-Update-Range", "append")
+        .body("extra")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(utils::error_code(&resp), Some("upload-disabled"));
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("test.txt"))?,
+        "This is test.txt"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn patch_overwrite_requires_delete(
+    #[with(&["--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(b"PATCH", format!("{}test.txt", server.url()))
+        .header("X-Update-Range", "bytes=0-")
+        .body("nope")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(utils::error_code(&resp), Some("delete-disabled"));
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("test.txt"))?,
+        "This is test.txt"
+    );
     Ok(())
 }

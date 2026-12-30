@@ -118,6 +118,8 @@ pub struct AdvancedSettings {
     )]
     #[default(default_tls_handshake_timeout())]
     pub tls_handshake_timeout: Duration,
+    #[serde(default)]
+    pub skip_internal_log: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Default)]
@@ -206,6 +208,9 @@ pub(crate) fn apply_setting(args: &mut Args, setting: &str) -> Result<()> {
         "tls-handshake-timeout" => {
             args.set.tls_handshake_timeout = parse_duration_allow_zero(value)?;
         }
+        "skip-internal-log" => {
+            args.set.skip_internal_log = parse_bool(value)?;
+        }
         _ => bail!("Unknown setting `{key}`. Run `dufs --set help` to list available settings"),
     }
     Ok(())
@@ -279,6 +284,14 @@ pub(crate) fn check_removed_keys(contents: &str) -> Result<()> {
         bail!("`allow-symlink` has been removed, use `external-symlinks` instead");
     }
     Ok(())
+}
+
+pub(crate) fn parse_bool(value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => bail!("Invalid boolean `{value}`, expected `true` or `false`"),
+    }
 }
 
 pub(crate) fn parse_duration(value: &str) -> Result<Duration> {
@@ -771,6 +784,83 @@ mod tests {
             .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
             .unwrap();
         assert!(Args::parse(matches).is_err());
+    }
+
+    #[test]
+    fn parse_bool_accepts_case_insensitive_literals() {
+        for (input, expected) in [
+            ("true", true),
+            ("TRUE", true),
+            ("TrUe", true),
+            ("false", false),
+            ("FALSE", false),
+            (" FaLsE ", false),
+        ] {
+            assert_eq!(parse_bool(input).unwrap(), expected, "{input}");
+        }
+        for input in ["", "yes", "1", "maybe"] {
+            assert!(parse_bool(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn parse_duration_units_and_overflow() {
+        assert_eq!(
+            parse_duration("1h30m250ms").unwrap(),
+            Duration::from_millis(90 * 60 * 1000 + 250)
+        );
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration_allow_zero("0").unwrap(), Duration::ZERO);
+        for input in [
+            "",
+            "3",
+            "1x",
+            "0s",
+            "99999999999999999999s",
+            "18446744073709551615d",
+            "18446744073709551615h1h",
+        ] {
+            let err = parse_duration(input).unwrap_err().to_string();
+            assert!(
+                err.contains("Invalid duration") || err.contains("too large"),
+                "{input}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_size_units_and_overflow() {
+        for (input, expected) in [
+            ("0", 0),
+            ("42b", 42),
+            ("1k", 1024),
+            ("2kb", 2048),
+            ("3kib", 3 * 1024),
+            ("1m", 1024 * 1024),
+            ("2mb", 2 * 1024 * 1024),
+            ("3mib", 3 * 1024 * 1024),
+            ("1g", 1024 * 1024 * 1024),
+            ("2gb", 2 * 1024 * 1024 * 1024),
+            ("3gib", 3 * 1024 * 1024 * 1024),
+            ("1t", 1024 * 1024 * 1024 * 1024),
+            ("2tb", 2 * 1024 * 1024 * 1024 * 1024),
+            ("3tib", 3 * 1024 * 1024 * 1024 * 1024),
+        ] {
+            assert_eq!(parse_size(input).unwrap(), expected, "{input}");
+        }
+        for input in [
+            "",
+            "4x",
+            "-1m",
+            "99999999999999999999",
+            "18446744073709551615t",
+        ] {
+            let err = parse_size(input).unwrap_err().to_string();
+            assert!(
+                err.contains("Invalid size") || err.contains("too large"),
+                "{input}: {err}"
+            );
+        }
     }
 
     #[test]

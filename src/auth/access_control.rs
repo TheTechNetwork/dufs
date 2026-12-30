@@ -258,21 +258,33 @@ impl AccessControl {
         method: &Method,
         root: &Path,
     ) -> Option<GuardedAccess> {
+        self.guard_with_target_mode(access_paths, path, method, root, false)
+            .await
+    }
+    async fn guard_with_target_mode(
+        &self,
+        access_paths: &AccessPaths,
+        path: &str,
+        method: &Method,
+        root: &Path,
+        replace_final_symlink: bool,
+    ) -> Option<GuardedAccess> {
         let mut target = access_paths.guard(path, method, Some(root)).await?;
         if self.empty || matches!(method.as_str(), "CHECKAUTH" | "LOGOUT") {
             return Some(GuardedAccess::from_paths(target));
         }
         let trimmed = path.trim_matches('/');
-        // Removing a final symlink only unlinks the link entry itself; it does
-        // not touch or modify the target. The request path's permission and
-        // stricter descendant rules under it are still enforced, but the
-        // target's permission (and subtree) must not block the unlink,
+        // Removing or replacing a final symlink only acts on the link entry
+        // itself; it does not touch or modify the target. The request path's
+        // permission and stricter descendant rules under it are still enforced,
+        // but the target's permission (and subtree) must not block the unlink,
         // otherwise a read-only target would make the link undeletable. Moving
         // the link can make it available under a new name, so `MOVE` continues
         // to check the target.
-        let checks_link_entry = is_recursive_write(method);
+        let checks_link_entry = is_recursive_write(method) || replace_final_symlink;
         let is_final_symlink = checks_link_entry && is_symlink_entry(path, root).await;
-        let is_final_symlink_delete = is_final_symlink && method == Method::DELETE;
+        let is_final_symlink_entry_only =
+            is_final_symlink && (method == Method::DELETE || replace_final_symlink);
         if is_final_symlink {
             // Both unlinking and renaming a link entry, as a `MOVE` source or
             // destination, act on the real link entry, which may be reached
@@ -287,7 +299,7 @@ impl AccessControl {
         }
         match resolve_target_rel(path, root).await {
             ResolvedTarget::Inside(resolved) => {
-                if resolved != trimmed && !is_final_symlink_delete {
+                if resolved != trimmed && !is_final_symlink_entry_only {
                     let target_node = access_paths
                         .guard_symlink_target(&resolved, method, Some(root))
                         .await?;
@@ -401,11 +413,33 @@ impl AccessControl {
         method: &Method,
         root: &Path,
     ) -> Option<GuardedAccess> {
+        self.guard_for_mode(user, path, method, root, false).await
+    }
+    /// Authorize a destination that may replace a final symlink entry itself.
+    /// The canonical link path is checked, but the link target is not treated
+    /// as modified, matching DELETE's final-symlink semantics.
+    pub async fn guard_for_entry_replacement(
+        &self,
+        user: Option<&str>,
+        path: &str,
+        method: &Method,
+        root: &Path,
+    ) -> Option<GuardedAccess> {
+        self.guard_for_mode(user, path, method, root, true).await
+    }
+    async fn guard_for_mode(
+        &self,
+        user: Option<&str>,
+        path: &str,
+        method: &Method,
+        root: &Path,
+        replace_final_symlink: bool,
+    ) -> Option<GuardedAccess> {
         if self.empty {
             return Some(GuardedAccess::new(AccessPerm::ReadWrite));
         }
         let access_paths = self.access_paths_for(user)?;
-        self.guard_with_target(access_paths, path, method, root)
+        self.guard_with_target_mode(access_paths, path, method, root, replace_final_symlink)
             .await
     }
     /// Whether `user` may perform `method` on `path`, including the canonical
@@ -531,9 +565,10 @@ pub(crate) fn is_readonly_method(method: &Method) -> bool {
         || matches!(method.as_str(), "PROPFIND" | "CHECKAUTH" | "LOGOUT")
 }
 
-/// Methods that operate on every descendant of the request path.
+/// Methods that may replace a final symlink entry or operate on every
+/// descendant of the request path.
 pub(crate) fn is_recursive_write(method: &Method) -> bool {
-    matches!(method, &Method::DELETE) || method.as_str() == "MOVE"
+    matches!(method, &Method::DELETE) || matches!(method.as_str(), "MOVE" | "COPY")
 }
 
 pub(crate) fn split_account_paths(s: &str) -> Option<(&str, &str)> {
@@ -569,6 +604,8 @@ pub(crate) fn split_rules(rules: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use assert_fs::prelude::*;
 
     #[test]
     fn test_split_account_paths() {
@@ -843,5 +880,105 @@ mod tests {
             auth.target_has_restricted_descendant(Some("alice"), "public/link", &root)
                 .await
         );
+    }
+
+    #[test]
+    fn test_reject_invalid_rule_syntax_and_duplicate_anonymous() {
+        for rules in [
+            vec!["@/", "@/"],
+            vec!["user:pass@/:rw", "@/", "@/:ro"],
+            vec![":pass@/:rw"],
+            vec!["user:@/:rw"],
+            vec!["user:pass@/:rwx"],
+            vec!["user:pass@/:rw,/:ro"],
+        ] {
+            assert!(AccessControl::new(&rules).is_err(), "{rules:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_propagates_stale_digest_nonce() {
+        use crate::auth::test_util::*;
+        let mut auth = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        auth.nonce_secret = test_nonce_secret();
+        let nonce = nonce_with_offset(DEFAULT_DIGEST_AUTH_TIMEOUT.as_secs() as u32 + 60);
+        let authorization = digest_authorization("user", "pass", &nonce, "/index.html", "00000001");
+        let outcome = auth
+            .guard(&GuardRequest {
+                path: "index.html",
+                method: &Method::GET,
+                request_target: "/index.html",
+                authorization: Some(&authorization),
+                token: None,
+                root: Path::new("."),
+                digest_auth_timeout: DEFAULT_DIGEST_AUTH_TIMEOUT,
+            })
+            .await;
+        assert!(matches!(
+            outcome,
+            GuardOutcome::Unauthorized { stale: true }
+        ));
+    }
+
+    #[tokio::test]
+    async fn verify_token_rejects_malformed_and_removed_user() {
+        let mut auth = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        auth.set_tokengen_secret("instance-secret").unwrap();
+        let token = auth
+            .generate_token("index.html", "user", Duration::from_secs(60))
+            .unwrap();
+        assert!(auth.verify_token("deadbeef", "index.html").is_err());
+        assert!(auth
+            .verify_token(&token.replace('a', "z"), "index.html")
+            .is_err());
+
+        let mut changed = AccessControl::new(&["other:pass@/:rw"]).unwrap();
+        changed.set_tokengen_secret("instance-secret").unwrap();
+        assert!(changed.verify_token(&token, "index.html").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guard_denies_unresolved_symlink_target() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        std::os::unix::fs::symlink("loop", dir.path().join("loop")).unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let auth = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        assert!(
+            !auth
+                .can_access(Some("user"), "loop", &Method::GET, &root)
+                .await
+        );
+        assert!(
+            !auth
+                .can_access(Some("user"), "loop", &Method::DELETE, &root)
+                .await
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guard_token_denies_unresolved_symlink_target() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("public").create_dir_all().unwrap();
+        std::os::unix::fs::symlink("loop", dir.path().join("public/loop")).unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let mut auth = AccessControl::new(&["user:pass@/public:rw"]).unwrap();
+        auth.set_tokengen_secret("instance-secret").unwrap();
+        let token = auth
+            .generate_token("public/loop", "user", Duration::from_secs(60))
+            .unwrap();
+        let outcome = auth
+            .guard(&GuardRequest {
+                path: "public/loop",
+                method: &Method::GET,
+                request_target: "/public/loop",
+                authorization: None,
+                token: Some(&token),
+                root: &root,
+                digest_auth_timeout: DEFAULT_DIGEST_AUTH_TIMEOUT,
+            })
+            .await;
+        assert!(matches!(outcome, GuardOutcome::Forbidden));
     }
 }

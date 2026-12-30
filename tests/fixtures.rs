@@ -67,17 +67,26 @@ impl CommandSpawn for Command {
 }
 
 #[allow(dead_code)]
-pub const BIN_FILE: &str = "😀.bin";
+pub const BIN_FILE: &str = "binary.bin";
+
+/// Deliberately includes non-ASCII characters, spaces, a literal XML entity
+/// (`&amp;`), and URL-reserved characters (`&`, `#`, `%`, `=`) so encoding and
+/// escaping are exercised across paths, queries, listings, and archives.
+#[allow(dead_code)]
+pub const SPECIAL_CHARS_FILE: &str = "😀 中文 &amp; &'~-%#= [a]@c.bin";
 
 /// File names for testing purpose
 #[allow(dead_code)]
 pub static FILES: &[&str] = &[
+    ".env",
+    "100%.txt",
     "test.txt",
     "test.html",
     "index.html",
     #[cfg(not(target_os = "windows"))]
     "file\n1.txt",
     BIN_FILE,
+    SPECIAL_CHARS_FILE,
 ];
 
 /// Directory names for testing directory don't exist
@@ -89,16 +98,14 @@ pub static DIR_NO_FOUND: &str = "dir-no-found/";
 pub static DIR_NO_INDEX: &str = "dir-no-index/";
 
 /// Directory names for testing hidden
-#[allow(dead_code)]
-pub static DIR_GIT: &str = ".git/";
+const DIR_GIT: &str = ".git/";
 
 /// Directory names for testings assets override
 #[allow(dead_code)]
 pub static DIR_ASSETS: &str = "dir-assets/";
 
 /// Directory names for testing purpose
-#[allow(dead_code)]
-pub static DIRECTORIES: &[&str] = &["dir1/", "dir2/", "dir3/", DIR_NO_INDEX, DIR_GIT, DIR_ASSETS];
+const DIRECTORIES: &[&str] = &["dir1/", "dir2/", "dir3/", DIR_NO_INDEX, DIR_GIT, DIR_ASSETS];
 
 /// Every entry the default fixture exposes at the repository root.
 #[allow(dead_code)]
@@ -120,6 +127,8 @@ pub fn tmpdir() -> TempDir {
     for file in FILES {
         if *file == BIN_FILE {
             tmpdir.child(file).write_binary(b"bin\0\x00123").unwrap();
+        } else if *file == SPECIAL_CHARS_FILE {
+            tmpdir.child(file).write_str(file).unwrap();
         } else {
             tmpdir
                 .child(file)
@@ -142,6 +151,11 @@ pub fn tmpdir() -> TempDir {
                     tmpdir
                         .child(format!("{directory}{file}"))
                         .write_binary(b"bin\0\x00123")
+                        .unwrap();
+                } else if *file == SPECIAL_CHARS_FILE {
+                    tmpdir
+                        .child(format!("{directory}{file}"))
+                        .write_str(file)
                         .unwrap();
                 } else {
                     tmpdir

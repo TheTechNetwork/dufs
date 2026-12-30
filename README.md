@@ -285,7 +285,7 @@ Use a long random secret and do not reuse it across environments. Because a nonc
 
 #### Share Token
 
-Create a share token for a file with `?tokengen` to allow temporary access to that file without credentials:
+Create a share token with `?tokengen` to allow temporary, credential-free `GET`/`HEAD` access to a path (useful for browser downloads or clients that do not send `Authorization`):
 
 ```sh
 # Generate a token (requires authentication)
@@ -293,9 +293,13 @@ TOKEN=$(curl -sS -u admin:admin 'http://127.0.0.1:5000/file.txt?tokengen')
 
 # Access the file with the token, no credentials required
 curl "http://127.0.0.1:5000/file.txt?token=$TOKEN"
+
+# Download a directory as a ZIP archive with the token
+TOKEN=$(curl -sS -u admin:admin 'http://127.0.0.1:5000/dir/?tokengen')
+curl -o dir.zip "http://127.0.0.1:5000/dir/?token=$TOKEN&zip"
 ```
 
-- **Scope**: valid only for GET/HEAD requests to that exact path; cannot create new tokens.
+- **Scope**: signed for one exact request path and accepted only for `GET`/`HEAD`; it cannot be used for another path, for write methods, or to create new tokens.
 - **Derivation**:
   ```text
   secret_hash = SHA-256("dufs-tokengen-secret-v1\0" + secret)
@@ -353,6 +357,11 @@ dufs --log-format '{"time":"$time_local","addr":"$remote_addr","uri":"$request_u
 Disable http log
 ```
 dufs --log-format=''
+```
+
+Skip access logs for successful internal requests (`/__dufs__/health` and built-in assets `/__dufs_v<version>__/*`), useful when a load balancer probes the health endpoint frequently:
+```
+dufs --set skip-internal-log=true
 ```
 
 Log user-agent
@@ -485,6 +494,7 @@ dufs --set help  # list all advanced settings
 | `max-connections` | `1024` | Max simultaneous connections across all listeners; `0` for unlimited |
 | `header-read-timeout` | `30s` | Max duration to detect protocol and read HTTP/1 request headers; `0` to disable |
 | `tls-handshake-timeout` | `10s` | Max duration of TLS handshake; `0` to disable |
+| `skip-internal-log` | `false` | Skip access logs for successful internal requests (health check, built-in assets) |
 
 Durations use units `ms`/`s`/`m`/`h`/`d` and may be combined, e.g. `3d`, `8h`, `5m30s`.
 Sizes use units `b`/`k`/`m`/`g`/`t` (1024-based), e.g. `4m`, `20m`, `1g`.
