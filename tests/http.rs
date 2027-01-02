@@ -263,6 +263,36 @@ fn head_dir_zip(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 
 #[cfg(unix)]
 #[rstest]
+fn get_dir_zip_aborts_on_entry_error(
+    #[with(&["-A", "--allow-archive"])] server: TestServer,
+) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let zip_dir = server.path().join("broken-zip");
+    std::fs::create_dir_all(zip_dir.join("sub"))?;
+    let unreadable = zip_dir.join("sub/unreadable.txt");
+    std::fs::write(&unreadable, "SECRET")?;
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))?;
+    if std::fs::File::open(&unreadable).is_ok() {
+        // Privileged users bypass file permissions.
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600))?;
+        return Ok(());
+    }
+
+    let resp = reqwest::blocking::get(format!("{}broken-zip/?zip", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    let result = resp.bytes();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600))?;
+    result.expect_err("truncated ZIP response must not end successfully");
+
+    // The failed transfer must not affect subsequent requests.
+    let resp = reqwest::blocking::get(server.url())?;
+    assert_eq!(resp.status(), 200);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
 fn get_dir_zip_keeps_directories(
     #[with(&["-A", "--external-symlinks"])] server: TestServer,
 ) -> Result<(), Error> {
@@ -663,7 +693,8 @@ fn put_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text()?, "abc");
 
-    // RFC 9110 §9.3.4: overwriting an existing representation is 204.
+    // RFC 9110 §9.3.4 requires 201 only when creating a new resource; dufs
+    // returns 204 when overwriting an existing representation.
     let resp = fetch!(b"PUT", &url).body(b"xyz".to_vec()).send()?;
     assert_eq!(resp.status(), 204);
     let resp = reqwest::blocking::get(url)?;

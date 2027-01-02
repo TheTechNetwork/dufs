@@ -44,7 +44,7 @@ impl Server {
         ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
-        if path.extension().is_none() {
+        if !ctx.via_token && path.extension().is_none() {
             let index_path = self.args.serve_path.join(INDEX_NAME);
             let index_is_file = fs::metadata(&index_path)
                 .await
@@ -170,9 +170,7 @@ impl Server {
                 HeaderValue::from_static("nosniff"),
             );
             if ctx.head_only() {
-                // HEAD skips listing/search, so the generated output does not
-                // represent the GET body. Omit Content-Length instead of
-                // advertising a mismatched one.
+                // HEAD skips listing/search; don't advertise a mismatched Content-Length.
                 return Ok(());
             }
             res.headers_mut()
@@ -226,9 +224,7 @@ impl Server {
             HeaderValue::from_static("nosniff"),
         );
         if ctx.head_only() {
-            // HEAD skips listing/search, so the generated output does not
-            // represent the GET body. Omit Content-Length instead of
-            // advertising a mismatched one.
+            // HEAD skips listing/search; don't advertise a mismatched Content-Length.
             return Ok(());
         }
         res.headers_mut()

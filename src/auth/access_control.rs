@@ -100,6 +100,11 @@ impl AccessControl {
             if access_paths.has_conflicting_names() {
                 bail!("Ambiguous auth paths for `{user}`: names may alias on some filesystems");
             }
+            if users.contains_key(user) {
+                bail!(
+                    "Invalid auth, duplicate user `{user}`: combine paths with commas in a single rule"
+                );
+            }
             if pass.starts_with("$6$") {
                 use_hashed_password = true;
             }
@@ -492,14 +497,13 @@ impl AccessControl {
             None => self.anonymous.as_ref(),
         }
     }
-    /// Whether `user` may read `path` according to the complete rule tree.
+    /// Whether `user` may read `path` for the non-token SPA fallback, which
+    /// serves the root index file for extensionless paths.
     ///
-    /// Unlike [`Self::guard`], the check is not scoped to the request path. It
-    /// is used for files that are served implicitly, such as the index file
-    /// rendered for a directory request or used as the SPA fallback. A share
-    /// token's path scope is intentionally not re-applied here: the token
-    /// scopes the requested route, while the index file is part of that
-    /// route's response.
+    /// Directory index rendering uses [`AccessPaths::entry_access`] and
+    /// [`Self::can_access`] inline instead of this helper. The SPA fallback can
+    /// read an index file outside a token's path scope, so callers must reject
+    /// token-authenticated requests before calling this.
     pub async fn can_read(&self, user: Option<&str>, path: &str, root: &Path) -> bool {
         self.can_access_file(user, path, &Method::GET, root).await
     }
@@ -891,6 +895,8 @@ mod tests {
             vec!["user:@/:rw"],
             vec!["user:pass@/:rwx"],
             vec!["user:pass@/:rw,/:ro"],
+            vec!["alice:pass@/secret:ro", "alice:pass@/:rw"],
+            vec!["alice:$6$salt$hash@/secret:ro", "alice:plain@/:rw"],
         ] {
             assert!(AccessControl::new(&rules).is_err(), "{rules:?}");
         }
